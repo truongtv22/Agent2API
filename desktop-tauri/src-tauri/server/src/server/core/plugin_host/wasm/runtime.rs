@@ -72,8 +72,6 @@ enum InvocationContext {
     DoubaoImage(super::conversation::ConversationCall),
     DesktopImport(super::native::chatglm::DesktopCall),
     DesktopLaunch(super::desktop_launch::binding::Call),
-    CodeArtsRefresh(Arc<super::codearts_refresh::Call>),
-    ClineFreeRefresh(Arc<super::cline_free_refresh::Call>),
     DoubaoRewards(Arc<super::doubao_rewards::Call>),
 }
 
@@ -114,9 +112,12 @@ impl Runtime {
                 let method = input["method"].as_str().ok_or_else(|| wasmtime::Error::msg("Wasm 调用缺少方法"))?;
                 let result = caller.data_mut().context.invoke_at(method, input["params"].clone(), received).await;
                 let upstream_bytes = caller.data_mut().context.progress.take();
-                let remaining = caller.get_fuel()?;
-                let grant = if result.is_ok() { caller.data_mut().budget.replenish(remaining, upstream_bytes) } else { 0 };
-                if grant > 0 { caller.set_fuel(remaining.saturating_add(grant))?; }
+                if result.is_ok() && upstream_bytes > 0 && caller.data().budget.is_adaptive() {
+                    caller.data_mut().context.spin_calls = 0;
+                    let remaining = caller.get_fuel()?;
+                    let grant = caller.data_mut().budget.replenish(remaining, upstream_bytes);
+                    if grant > 0 { caller.set_fuel(remaining.saturating_add(grant))?; }
+                }
                 caller.data().capture(caller.get_fuel().ok(), None);
                 drop(input);
                 drop(bytes);
@@ -157,54 +158,51 @@ impl Runtime {
     pub(super) fn module_digest(&self) -> &str { &self.module_digest }
 
     pub async fn invoke(&self, method: &str, params: Value, timeout: Duration, sink: Option<Sink>) -> Result<Value, proto::WireError> {
-        self.invoke_inner(method, params, timeout, sink, InvocationContext::Ordinary).await
+        self.invoke_inner(method, params, timeout, sink, None, InvocationContext::Ordinary).await
+    }
+
+    pub async fn invoke_with_cancel(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        sink: Option<Sink>,
+        cancel: Option<tokio_util::sync::CancellationToken>,
+    ) -> Result<Value, proto::WireError> {
+        self.invoke_inner(method, params, timeout, sink, cancel, InvocationContext::Ordinary).await
     }
 
     pub(super) async fn invoke_doubao_image(&self, call: super::conversation::ConversationCall,
         mut ended: super::conversation::ExecutionGuard, params: Value, timeout: Duration,
     ) -> Result<Value, proto::WireError> {
-        let result = self.invoke_inner("images.generate", params, timeout, None, InvocationContext::DoubaoImage(call)).await;
+        let result = self.invoke_inner("images.generate", params, timeout, None, None, InvocationContext::DoubaoImage(call)).await;
         ended.finish(result.is_ok());
         result
     }
 
-    pub(super) async fn invoke_claim(&self, method: &str, params: Value, timeout: Duration,
-        owner: super::verification::lease::Owner) -> Result<Value, proto::WireError> {
-        self.invoke_inner(method, params, timeout, None, InvocationContext::Claim(ClaimContext::Ordinary(owner))).await
+    pub(super) async fn invoke_claim_with_cancel(&self, method: &str, params: Value, timeout: Duration,
+        owner: super::verification::lease::Owner, cancel: Option<tokio_util::sync::CancellationToken>) -> Result<Value, proto::WireError> {
+        self.invoke_inner(method, params, timeout, None, cancel, InvocationContext::Claim(ClaimContext::Ordinary(owner))).await
     }
 
     pub(super) async fn invoke_checkin(&self, call: super::checkin_call::CheckinCallRef,
         params: Value, timeout: Duration, owner: Option<super::verification::lease::Owner>,
         persistence: super::checkin_call::persistence::PersistenceSlot,
     ) -> Result<Value, proto::WireError> {
-        self.invoke_inner(proto::methods::gateway::CHECKIN_CLAIM, params, timeout, None,
+        self.invoke_inner(proto::methods::gateway::CHECKIN_CLAIM, params, timeout, None, None,
             InvocationContext::Claim(ClaimContext::Checkin { owner, call, persistence })).await
     }
 
     pub(super) async fn invoke_verification(&self, call: super::verification::VerificationCall) -> Result<Value, proto::WireError> {
         let params = call.params();
         let timeout = call.remaining();
-        self.invoke_inner("admin.action", params, timeout, None, InvocationContext::Verification(call)).await
+        self.invoke_inner("admin.action", params, timeout, None, None, InvocationContext::Verification(call)).await
     }
 
     pub(super) async fn invoke_managed(&self, call: crate::server::core::login::managed::Call,
         params: Value, timeout: Duration, kiro: Option<Arc<super::managed::kiro_execution::KiroExecution>>,
     ) -> Result<Value, proto::WireError> {
-        self.invoke_inner(call.method(), params, timeout, None, InvocationContext::Managed { call, kiro }).await
-    }
-
-    pub(super) async fn invoke_codearts_refresh(&self, call: Arc<super::codearts_refresh::Call>,
-        params: Value, timeout: Duration,
-    ) -> Result<Value, proto::WireError> {
-        self.invoke_inner(proto::methods::gateway::TOKEN_REFRESH, params, timeout, None,
-            InvocationContext::CodeArtsRefresh(call)).await
-    }
-
-    pub(super) async fn invoke_cline_free_refresh(&self, call: Arc<super::cline_free_refresh::Call>,
-        params: Value, timeout: Duration,
-    ) -> Result<Value, proto::WireError> {
-        self.invoke_inner(proto::methods::gateway::TOKEN_REFRESH, params, timeout, None,
-            InvocationContext::ClineFreeRefresh(call)).await
+        self.invoke_inner(call.method(), params, timeout, None, None, InvocationContext::Managed { call, kiro }).await
     }
 
     pub(super) async fn invoke_doubao_rewards(&self, call: Arc<super::doubao_rewards::Call>,
@@ -213,17 +211,17 @@ impl Runtime {
         let method = if params["claim"].as_str().is_some_and(|claim| !claim.is_empty()) {
             proto::methods::gateway::CLAIM
         } else { proto::methods::gateway::CLAIM_STATUS };
-        self.invoke_inner(method, params, timeout, None, InvocationContext::DoubaoRewards(call)).await
+        self.invoke_inner(method, params, timeout, None, None, InvocationContext::DoubaoRewards(call)).await
     }
 
     pub(super) async fn invoke_desktop_launch(&self, call: super::desktop_launch::binding::Call,
         method: &str, params: Value, timeout: Duration) -> Result<Value, proto::WireError> {
-        self.invoke_inner(method, params, timeout, None, InvocationContext::DesktopLaunch(call)).await
+        self.invoke_inner(method, params, timeout, None, None, InvocationContext::DesktopLaunch(call)).await
     }
 
     pub(super) async fn invoke_desktop_import(&self, call: super::native::chatglm::DesktopCall,
         params: Value, timeout: Duration) -> Result<Value, proto::WireError> {
-        self.invoke_inner(proto::methods::gateway::ACCOUNT_NORMALIZE, params, timeout, None,
+        self.invoke_inner(proto::methods::gateway::ACCOUNT_NORMALIZE, params, timeout, None, None,
             InvocationContext::DesktopImport(call)).await
     }
 
@@ -233,7 +231,7 @@ impl Runtime {
         if !input.matches(&ended) {
             return Err(proto::WireError::with_code("Wasm 对话结束守卫不属于本次调用", "forbidden"));
         }
-        let result = self.invoke_inner(proto::methods::gateway::CONVERSATION, Value::Null, timeout, Some(sink),
+        let result = self.invoke_inner(proto::methods::gateway::CONVERSATION, Value::Null, timeout, Some(sink), None,
             InvocationContext::Conversation(input)).await;
         // 只记录执行返回/中断，不把插件 JSON 的业务状态当成任务成功。
         ended.finish(result.is_ok());
@@ -241,8 +239,11 @@ impl Runtime {
     }
 
     async fn invoke_inner(&self, method: &str, params: Value, timeout: Duration, sink: Option<Sink>,
+        external_cancel: Option<tokio_util::sync::CancellationToken>,
         entry: InvocationContext) -> Result<Value, proto::WireError> {
-        let cancel = sink.as_ref().map(|sink| sink.cancel.clone()).unwrap_or_else(|| self.shared.cancel.child_token());
+        let cancel = sink.as_ref().map(|sink| sink.cancel.clone())
+            .or(external_cancel)
+            .unwrap_or_else(|| self.shared.cancel.child_token());
         use crate::server::core::runtime_capacity::{self as capacity, Class};
         let interactive = matches!(&entry, InvocationContext::Verification(_));
         let (account, caller, input_bytes) = match &entry {
@@ -259,21 +260,53 @@ impl Runtime {
             else if capacity::background() || matches!(method, "tasks.run" | "usage.query" | "checkin.claim" | "claim" | "claim.status" | "models.refresh") {
                 Class::Background
             } else { Class::Interactive };
+        let usage_query = method == proto::methods::gateway::USAGE_QUERY
+            || crate::server::core::usage_query::is_account_query(&self.shared.options.provider, &account);
         let call_deadline = crate::server::core::usage_query::account_query_deadline(&self.shared.options.provider, &account)
             .map_or(tokio::time::Instant::now() + timeout, |deadline| deadline.min(tokio::time::Instant::now() + timeout));
         let query_reserved = !interactive && super::query_queue::reserved(&self.shared, &account, method)?;
-        let diagnostics = super::diagnostics::Invocation::new(&self.shared.options.provider, method, &self.module_digest);
+        let diagnostics = super::diagnostics::Invocation::new(&self.shared.options.provider, method, &self.module_digest, usage_query);
         let work = async {
+            let wait_started = tokio::time::Instant::now();
             let queue_deadline = (tokio::time::Instant::now() + Duration::from_secs(capacity::limits().queue_wait_seconds)).min(call_deadline);
             let _hard_limit = if matches!(class, Class::Conversation | Class::Image) {
                 match &self.shared.execution_slots {
-                    Some(slots) => Some(tokio::time::timeout_at(queue_deadline, slots.acquire()).await
-                        .map_err(|_| capacity::busy())?.map_err(|_| capacity::busy())?),
+                    Some(slots) => match tokio::time::timeout_at(queue_deadline, slots.acquire()).await {
+                        Ok(Ok(permit)) => Some(permit),
+                        Ok(Err(_)) | Err(_) => {
+                            let rejection = capacity::record_slot_rejection(class, wait_started.elapsed());
+                            crate::server::logging::log_with_level(
+                                "[Plugin]",
+                                &format!(
+                                    "⚠️ 插件执行槽位已满 (503 plugin_busy): 提供商={} 方法={} {}",
+                                    self.shared.options.provider, method, rejection.describe(),
+                                ),
+                                "warn",
+                            );
+                            return Err(rejection.into_wire_error());
+                        }
+                    },
                     None => None,
                 }
             } else { None };
             let _ticket = if interactive || query_reserved { None } else {
-                Some(capacity::acquire(class, &self.shared.options.provider, &caller, input_bytes, queue_deadline, &cancel).await?)
+                match capacity::acquire_detailed(class, &self.shared.options.provider, &caller, input_bytes, queue_deadline, &cancel).await {
+                    Ok(ticket) => Some(ticket),
+                    Err(capacity::AcquireError::Cancelled) => {
+                        return Err(capacity::AcquireError::Cancelled.into_wire_error());
+                    }
+                    Err(capacity::AcquireError::Rejected(rejection)) => {
+                        crate::server::logging::log_with_level(
+                            "[Plugin]",
+                            &format!(
+                                "⚠️ 插件容量排队超时/拒绝 (503 plugin_busy): 提供商={} 方法={} {}",
+                                self.shared.options.provider, method, rejection.describe(),
+                            ),
+                            "warn",
+                        );
+                        return Err(rejection.into_wire_error());
+                    }
+                }
             };
             let _input_memory = capacity::Allocation::new(input_bytes)?;
             diagnostics.phase("preparing");
@@ -315,14 +348,6 @@ impl Runtime {
                             call.enter(self, method, &context.account)?;
                             context.doubao_rewards = Some(call);
                         }
-                        InvocationContext::ClineFreeRefresh(call) => {
-                            call.enter(self, method, &context.account)?;
-                            context.cline_free_refresh = Some(call);
-                        }
-                        InvocationContext::CodeArtsRefresh(call) => {
-                            call.enter_once(self, method, &context.account)?;
-                            context.codearts_refresh = Some(call);
-                        }
                         InvocationContext::DesktopLaunch(call) => {
                             if !matches!(method, super::desktop_launch::declaration::CHECK | super::desktop_launch::declaration::PREPARE) {
                                 return Err(proto::WireError::with_code("本机启动上下文不能用于其他操作", "forbidden"));
@@ -360,32 +385,24 @@ impl Runtime {
                     && crate::server::core::usage_query::is_account_query(&self.shared.options.provider, &context.account);
             context.desktop_selected = super::desktop_credentials::selected_import(&self.shared.options.provider)
                 && (method == "login.start" || method == proto::methods::gateway::ACCOUNT_NORMALIZE);
-            if method == proto::methods::gateway::ACCOUNT_NORMALIZE && super::desktop_credentials::supplied_import() {
-                if super::legacy_credentials::selected(&self.shared.options.provider, &params)? {
-                    context.permission("credentials.legacy-import.v1")?;
-                    let credentials = super::legacy_credentials::prepare(&self.shared.options.provider)?;
-                    if matches!(self.shared.options.provider.as_str(), "autoclaw" | "autoclaw-intl") {
-                        context.supplied_credentials = Some(super::desktop_credentials::supplied_tokens(
-                            &json!({ "source": { "kind": "manual", "payload": credentials } }))?);
-                    }
-                    context.supplied_legacy_credentials = Some(credentials);
-                } else if matches!(self.shared.options.provider.as_str(), "autoclaw" | "autoclaw-intl") {
-                    context.supplied_credentials = Some(super::desktop_credentials::supplied_tokens(&params)?);
-                }
+            if method == proto::methods::gateway::ACCOUNT_NORMALIZE
+                && super::desktop_credentials::supplied_import()
+                && matches!(self.shared.options.provider.as_str(), "autoclaw" | "autoclaw-intl")
+            {
+                context.supplied_credentials = Some(super::desktop_credentials::supplied_tokens(&params)?);
             }
             if method == proto::methods::gateway::ACCOUNT_NORMALIZE && super::desktop_credentials::supplied_import()
                 && self.shared.options.provider == "kuku" && params["source"]["kind"] == "file_base64" {
                 context.permission("resources.cookie-file.v1")?;
                 context.supplied_cookie_file = Some(super::desktop_credentials::cookie_file::prepare(&params)?);
             }
-            if !context.account.is_empty() && context.codearts_refresh.is_none() && context.cline_free_refresh.is_none() && context.doubao_rewards.is_none() {
+            if !context.account.is_empty() && context.doubao_rewards.is_none() {
                 context.invoke("account.get", json!({})).await?;
             }
             if let Some(call) = &context.conversation { call.validate_context(&self.shared, &context.account)?; }
             if let Some(call) = &context.checkin_call { call.observe_context(&context)?; }
             let mut params = params;
             if context.supplied_cookie_file.is_some() { params["source"]["content"] = Value::Null; }
-            if context.cline_free_refresh.is_some() { params["desktopRefresh"] = json!(false); }
             if let Some(map) = params.as_object_mut() {
                 for key in ["proxy", "proxy_override", "plugin_trace", "client_stream"] { map.remove(key); }
                 if self.shared.options.provider == "raccoon" {
@@ -489,7 +506,8 @@ impl Runtime {
                         "authorization" | "x-api-key" | "api-key" | "cookie" | "proxy-authorization"));
                 }
             }
-            let limits = StoreLimitsBuilder::new().memory_size(self.shared.options.manifest.memory_mib * 1024 * 1024)
+            let memory_limit_mib = self.shared.options.effective_memory_mib(method == proto::methods::gateway::CONVERSATION);
+            let limits = StoreLimitsBuilder::new().memory_size(memory_limit_mib * 1024 * 1024)
                 .instances(1).memories(1).tables(2).table_elements(100_000).trap_on_grow_failure(true).build();
             let memory = capacity::MemoryBudget::new();
             memory.resize(2 * capacity::MIB)?;
@@ -539,7 +557,7 @@ impl Runtime {
                 }
                 Err(_) if store.data().limits.exhausted => {
                     let reason = store.data().limits.reason;
-                    let limit_mib = self.shared.options.manifest.memory_mib;
+                    let limit_mib = memory_limit_mib;
                     let input = store.data().input_bytes;
                     let (message, code) = match reason {
                         Some("table") => ("Wasm 插件表容量超限".to_string(), "plugin_resource_limit"),
@@ -561,7 +579,10 @@ impl Runtime {
         let result = tokio::select! {
             biased;
             _ = self.shared.cancel.cancelled() => Err(proto::WireError::with_code("Wasm 插件已关闭", "plugin_unavailable")),
-            _ = cancel.cancelled() => Err(proto::WireError::with_code("Wasm 调用已取消", proto::WireError::ABORTED)),
+            _ = cancel.cancelled() => Err(proto::WireError::with_code(
+                if method.starts_with("login.") { "登录已取消" } else { "Wasm 调用已取消" },
+                proto::WireError::ABORTED,
+            )),
             result = tokio::time::timeout_at(call_deadline, work) => result
                 .unwrap_or_else(|_| Err(proto::WireError::with_code("Wasm 插件调用超时", "timeout"))),
         };

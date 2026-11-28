@@ -63,8 +63,14 @@ function groupRatioOf(windows: UsageWindowReading[], rawValue: number | null): G
     }
   })
   const shortReadings = readings.filter(row => row.shortWindow && (row.percent !== null || row.unlimited))
-  const candidates = (shortReadings.length ? shortReadings : readings)
-    .flatMap(row => row.unlimited ? [100] : row.percent === null ? [] : [row.percent])
+  const exhaustedWithoutShort = [...exhaustedGroups].some(group =>
+    !measured.some(row => row.group === group && isShortWindow(row) && (row.percent !== null || row.unlimited)),
+  )
+  const candidates = [
+    ...(shortReadings.length ? shortReadings : readings)
+      .flatMap(row => row.unlimited ? [100] : row.percent === null ? [] : [row.percent]),
+    ...(shortReadings.length && exhaustedWithoutShort ? [0] : []),
+  ]
   if (candidates.length) {
     return {
       percent: Math.min(...candidates),
@@ -103,7 +109,7 @@ export function groupBalanceOf(members: AccountRecord[], scope: 'group' | 'filte
     if (entry.unlimited === true) { out.unlimited++; continue }
     const hasTotalLeft = Object.prototype.hasOwnProperty.call(entry, 'totalLeft')
     const rawValue = usageNumberOrNull(hasTotalLeft ? entry.totalLeft : entry.available)
-    const ratio = groupRatioOf(usageWindows(entry), rawValue)
+    const ratio = groupRatioOf(usageWindows(entry, now), rawValue)
     const unit = String(entry.unit || t('积分')).trim()
     const entryMode: 'additive' | 'ratio' | null =
       rawValue === null && ratio === null ? null : unit === '%' || rawValue === null ? 'ratio' : 'additive'

@@ -18,18 +18,21 @@
 //! 已装旧版的用户覆盖安装后，有两个遗留问题要在**新版首次启动**时自动处理：
 //!   1. 旧版拉起的 node 子进程变孤儿继续监听 3065 → `reclaim_port_from_legacy`
 //!      在确认是「自家旧版网关」后自动结束它（判定链见函数注释）；
-//!   2. 旧版安装目录里残留的 resources\node.exe（88MB）+ server.cjs →
-//!      `cleanup_legacy_resources` 在服务就绪后清掉。
+//!   2. 旧版安装目录里残留的 resources\node.exe（88MB）+ server.cjs 及 _up_\ui →
+//!      Windows 安装版由 NSIS 钩子在提权安装/升级阶段清理；`cleanup_legacy_resources`
+//!      仅作为普通可写目录的启动期兜底（无写入权限时静默跳过，不再报错）。
 //! 两个都只在升级后的第一次启动有实际动作，正常启动零开销。
 
 pub(crate) mod lifecycle;
 
+use std::collections::HashMap;
 #[cfg(windows)]
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
 // 端口归属查询与进程树结束改用 Win32 API 的原因见 Cargo.toml 里 windows-sys
 // 依赖处的说明：外部命令（taskkill / powershell）的字符串与进程创建行为会被
@@ -74,11 +77,11 @@ const HEALTH_INTERVAL: Duration = Duration::from_millis(100);
 /// 同时被 `commands::backend_status` 使用（前端启动阶段显示「服务已就绪」提示），
 /// 因此保持为公开函数、语义不变：能拿到 2xx 就算就绪。
 pub async fn is_ready(port: u16) -> bool {
-    let Ok(client) = local_client(HEALTH_TIMEOUT) else {
+    let Ok(client) = local_client() else {
         return false;
     };
     matches!(
-        client.get(format!("http://127.0.0.1:{port}/health")).send().await,
+        client.get(format!("http://127.0.0.1:{port}/health")).timeout(HEALTH_TIMEOUT).send().await,
         Ok(response) if response.status().is_success()
     )
 }
@@ -155,16 +158,28 @@ async fn start_once(app: &AppHandle, start: &lifecycle::Startup) -> Result<(), S
                 "⚠️  网络访问已开启但尚未配置 API Key：/v1/* 暂时拒绝服务，请在「网关 Key」页创建第一把",
             );
         }
-        // 网页管理面板（可选）：设了 ui_dir 网关就在本端口托管 ui/ 静态目录
-        //（含网页端 bridge），远程浏览器打开 http://<本机IP>:<端口> 即面板；
-        // 不开则保持桌面形态 —— 网关只出 API，界面仍由 Tauri 壳自己出。
+        // 网页管理面板（可选）：开发态直接读源码目录 ui/ 便于热调试；发布版直接复用
+        // Tauri 编译期内嵌进可执行文件的界面资源，不再在安装目录重复放第二份 ui/。
         if lan.lan_panel {
-            match resolve_ui_dir(app) {
-                Some(dir) => state.set_ui_dir(dir),
-                None => server::logging::log(
-                    "[Server]",
-                    "⚠️  网页面板资源缺失：网页管理面板无法托管（重装本程序可恢复），API 转发不受影响",
-                ),
+            if cfg!(debug_assertions) {
+                match resolve_dev_ui_dir() {
+                    Some(dir) => state.set_ui_dir(dir),
+                    None => server::logging::log(
+                        "[Server]",
+                        "⚠️  网页面板资源缺失：开发目录 ui/ 不存在，API 转发不受影响",
+                    ),
+                }
+            } else {
+                use server::EmbeddedUiAssets;
+                let assets = TauriUiAssets::new(app.asset_resolver());
+                if assets.etag("/index.html").is_some() {
+                    state.set_ui_assets(Arc::new(assets));
+                } else {
+                    server::logging::log(
+                        "[Server]",
+                        "⚠️  网页面板内嵌资源缺失：网页管理面板无法托管（重装本程序可恢复），API 转发不受影响",
+                    );
+                }
             }
         }
     }
@@ -211,25 +226,57 @@ async fn start_once(app: &AppHandle, start: &lifecycle::Startup) -> Result<(), S
     )))
 }
 
-/// 局域网面板托管用的 `ui/` 静态目录（与 headless 同一份界面文件）。
+/// 局域网面板开发态使用的 `ui/` 静态目录。
 ///
-/// release：tauri.conf.json 把 `../ui` 列进了 bundle resources —— 打包器会把
-/// 越出应用目录的 `..` 段映射成 `_up_`（见 tauri-utils `resources.rs` 的目标
-/// 路径规则），所以安装后落在资源目录的 `_up_/ui` 下（Windows NSIS 实测为
-/// `<install>/_up_/ui`）。只找 `ui/` 会永远找不到，面板托管随之静默降级成
-/// 「远程没界面」—— 两个候选都看一遍，把这种布局差异吃在这里。
-/// debug：资源不打包，直接指源码目录（`tauri dev` 时 ui-islands 的构建产物就
-/// 落在那里）。目录不存在返回 None —— 面板托管的缺失只是「远程没界面」，
-/// API 照常工作（headless 对 ui 缺失也是这个取舍）。
-fn resolve_ui_dir(app: &AppHandle) -> Option<std::path::PathBuf> {
-    if cfg!(debug_assertions) {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ui");
-        return dir.is_dir().then_some(dir);
+/// 发布版已改为直接读取随程序打包的嵌入资源（见 [`TauriUiAssets`]），
+/// 不再随安装包分发第二份磁盘 `ui/` 目录。
+fn resolve_dev_ui_dir() -> Option<std::path::PathBuf> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ui");
+    dir.is_dir().then_some(dir)
+}
+
+/// 桌面端内嵌静态资源适配器：把 Tauri 编译期内嵌的 `frontendDist` 暴露给局域网面板。
+struct TauriUiAssets {
+    resolver: tauri::AssetResolver<tauri::Wry>,
+    etags: HashMap<String, String>,
+}
+
+impl TauriUiAssets {
+    fn new(resolver: tauri::AssetResolver<tauri::Wry>) -> Self {
+        let etags = resolver
+            .iter()
+            .map(|(key, bytes)| {
+                let normalized = if key.starts_with('/') {
+                    key.into_owned()
+                } else {
+                    format!("/{key}")
+                };
+                let etag = embedded_etag(&bytes);
+                (normalized, etag)
+            })
+            .collect();
+        Self { resolver, etags }
     }
-    let base = app.path().resource_dir().ok()?;
-    [base.join("_up_").join("ui"), base.join("ui")]
-        .into_iter()
-        .find(|dir| dir.is_dir())
+}
+
+impl server::EmbeddedUiAssets for TauriUiAssets {
+    fn etag(&self, key: &str) -> Option<String> {
+        self.etags.get(key).cloned()
+    }
+
+    fn get(&self, key: &str) -> Option<Vec<u8>> {
+        let trimmed = key.strip_prefix('/').unwrap_or(key);
+        self.resolver.get(trimmed.to_string()).map(|asset| asset.bytes)
+    }
+}
+
+fn embedded_etag(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("W/\"{}-{:x}-{:x}\"", env!("CARGO_PKG_VERSION"), bytes.len(), hash)
 }
 
 /// 查端口上的监听进程（PID、镜像名、路径，以及两个身份标记）。
@@ -586,10 +633,10 @@ fn process_image_path(pid: u32) -> Option<String> {
 
 /// 端口上的服务是否是 WorkBuddy 网关（读 /health 的 product 特征字段）。
 async fn health_reports_workbuddy(port: u16) -> bool {
-    let Ok(client) = local_client(HEALTH_TIMEOUT) else {
+    let Ok(client) = local_client() else {
         return false;
     };
-    let Ok(response) = client.get(format!("http://127.0.0.1:{port}/health")).send().await
+    let Ok(response) = client.get(format!("http://127.0.0.1:{port}/health")).timeout(HEALTH_TIMEOUT).send().await
     else {
         return false;
     };
@@ -639,15 +686,12 @@ fn inside_system_dir(candidate: &str) -> bool {
     target.starts_with(root)
 }
 
-/// 清理旧版安装目录里残留的 Node 运行时。
+/// 清理旧版安装目录里残留的 Node 运行时与磁盘界面副本（启动期兜底）。
 ///
-/// NSIS 覆盖安装只覆盖同名文件，旧版多出来的 resources\node.exe（约 88MB）
-/// 与 resources\server.cjs 会一直躺在安装目录占磁盘。这里在服务就绪后清一次；
-/// 删除失败（被占用/权限不足）只记日志，下次启动再试。
-///
-/// 以当前可执行文件的父目录推导安装目录（而不是 Tauri 的 resource_dir，
-/// 后者可能带 `\\?\` verbatim 前缀，与磁盘上的真实路径形态不一致）。
-/// 开发态（target/debug 下）不存在 resources 子目录，天然跳过。
+/// Windows 系统盘安装目录（Program Files）平时对普通进程只读，清理主要由
+/// NSIS 安装/升级钩子在提权阶段完成；本函数主要覆盖普通可写目录场景。
+/// 遇到无写入权限（`PermissionDenied`）时安静跳过且仅写调试日志，避免每次
+/// 启动都在系统事件里刷出「拒绝访问」红色错误。
 fn cleanup_legacy_resources() {
     let Some(install_dir) = std::env::current_exe()
         .ok()
@@ -655,22 +699,53 @@ fn cleanup_legacy_resources() {
     else {
         return;
     };
+    cleanup_legacy_resources_in(&install_dir);
+}
+
+fn cleanup_legacy_resources_in(install_dir: &Path) {
     let resources = install_dir.join("resources");
+    let mut removed_resource = false;
     for name in ["node.exe", "server.cjs"] {
         let target = resources.join(name);
         if !target.exists() {
             continue;
         }
-        match std::fs::remove_file(&target) {
-            Ok(()) => {
-                server::logging::log("[Server]", &format!("已清理旧版残留的资源文件（升级迁移）: {name}"))
-            }
-            Err(error) => {
-                server::logging::log(
-                    "[Server]",
-                    &format!("清理旧版残留 {name} 失败（下次启动再试）: {error}"),
-                )
-            }
+        let ok_msg = format!("已清理旧版残留的资源文件（升级迁移）: {name}");
+        match remove_legacy_target(&target, false, &ok_msg, &format!("旧版残留 {name}")) {
+            Ok(()) => removed_resource = true,
+            Err(true) => return,
+            Err(false) => {}
+        }
+    }
+    if removed_resource {
+        let _ = std::fs::remove_dir(&resources);
+    }
+
+    // 旧版曾把 ../ui 拷贝到 _up_/ui；外层还含新版协议（_up_/_up_），仅在空时移除 _up_。
+    let legacy_up = install_dir.join("_up_");
+    let legacy_ui = legacy_up.join("ui");
+    if legacy_ui.is_dir()
+        && remove_legacy_target(&legacy_ui, true, "已清理旧版残留的磁盘界面副本（_up_/ui）", "旧版磁盘界面副本（_up_/ui）").is_ok()
+    {
+        let _ = std::fs::remove_dir(&legacy_up);
+    }
+}
+
+/// 删除单个旧版残留目标；无权限返回 `Err(true)`（调用方可早退），其余错误返回 `Err(false)`。
+fn remove_legacy_target(target: &Path, is_dir: bool, ok_msg: &str, label: &str) -> Result<(), bool> {
+    let result = if is_dir { std::fs::remove_dir_all(target) } else { std::fs::remove_file(target) };
+    match result {
+        Ok(()) => {
+            server::logging::log("[Server]", ok_msg);
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            server::logging::verbose("[Server]", &format!("跳过清理{label}（当前进程无写入权限，将在下次安装或升级时自动清理）"));
+            Err(true)
+        }
+        Err(error) => {
+            server::logging::verbose("[Server]", &format!("暂未清理{label}（下次启动或升级再试）: {error}"));
+            Err(false)
         }
     }
 }
@@ -690,4 +765,36 @@ pub async fn shutdown_and_wait(state: &AppState) -> Result<(), String> {
 #[allow(dead_code)]
 pub fn running_port(state: &AppState) -> Option<u16> {
     lifecycle::running_port(&state.backend)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cleanup_legacy_resources_in;
+
+    #[test]
+    fn cleanup_legacy_resources_cleans_legacy_and_preserves_licenses() {
+        let root = std::env::temp_dir().join(format!("agent2api-cleanup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let resources = root.join("resources");
+        let legacy_ui = root.join("_up_").join("ui");
+        let keep_licenses = root.join("_up_").join("_up_");
+        for dir in [&resources, &legacy_ui, &keep_licenses] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(resources.join("node.exe"), b"stub").unwrap();
+        std::fs::write(resources.join("server.cjs"), b"stub").unwrap();
+        std::fs::write(legacy_ui.join("index.html"), b"<html></html>").unwrap();
+        std::fs::write(keep_licenses.join("LICENSE"), b"AGPL").unwrap();
+
+        cleanup_legacy_resources_in(&root);
+        assert!(!resources.exists() && !legacy_ui.exists() && keep_licenses.join("LICENSE").is_file());
+
+        std::fs::remove_dir_all(&keep_licenses).unwrap();
+        std::fs::create_dir_all(&legacy_ui).unwrap();
+        std::fs::write(legacy_ui.join("app.js"), b"console.log(1)").unwrap();
+        cleanup_legacy_resources_in(&root);
+        assert!(!root.join("_up_").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

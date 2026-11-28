@@ -261,7 +261,10 @@ impl State {
             .unwrap_or("");
         let output = if reason == "stop" {
             parser::parse(&self.content, &self.context)?
-        } else if self.context.required || self.content.trim_start().starts_with(super::OPEN) {
+        } else if self.context.required
+            || self.content.contains(super::OPEN)
+            || self.content.contains(super::CLOSE)
+        {
             return Err(failed("网页模型未正常完成工具调用，未执行或自动续写"));
         } else {
             Output::Text(std::mem::take(&mut self.content))
@@ -273,7 +276,11 @@ impl State {
                         .push_back(self.delta(json!({ "content": text })));
                 }
             }
-            Output::Calls(calls) => {
+            Output::Calls { text, calls } => {
+                if !text.is_empty() {
+                    self.pending
+                        .push_back(self.delta(json!({ "content": text })));
+                }
                 self.pending
                     .push_back(self.delta(json!({ "tool_calls": calls })));
                 terminal["choices"][0]["finish_reason"] = json!("tool_calls");
@@ -298,6 +305,14 @@ impl State {
     }
 
     fn fail(&mut self, error: GatewayError) {
+        if !self.content.is_empty() {
+            let preview = diagnostic_preview(&self.content, 480);
+            crate::server::logging::log_with_level(
+                "[WebTools]",
+                &format!("{}（模型输出片段：{}）", error.message, preview),
+                "warn",
+            );
+        }
         self.content.clear();
         self.terminal.take();
         self.usage.clear();
@@ -309,4 +324,20 @@ impl State {
         self.ended = true;
         self.source.take();
     }
+}
+
+fn diagnostic_preview(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    let count = trimmed.chars().count();
+    let compact: String = if count <= max_chars {
+        trimmed.to_string()
+    } else {
+        let head: String = trimmed.chars().take(max_chars / 2).collect();
+        let tail: String = trimmed
+            .chars()
+            .skip(count.saturating_sub(max_chars / 2))
+            .collect();
+        format!("{head} …(共 {count} 字符)… {tail}")
+    };
+    compact.replace('\r', "\\r").replace('\n', "\\n")
 }

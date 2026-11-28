@@ -642,6 +642,11 @@ async fn attempt_queue(
     // 同样顺延（粘性不等于无条件）。
     let conv_key = super::route_state::RouteState::conversation_key(ctx.client_headers, &ctx.body);
     let sticky_generation = service.route.sticky_generation();
+    let sticky = super::error_policy_finish::StickyContext {
+        key: &conv_key,
+        model: &model,
+        generation: sticky_generation,
+    };
     let sticky_source = super::route_state::RouteState::conversation_source(ctx.client_headers, &ctx.body);
     if !conv_key.is_empty() {
         let mut decision = json!({
@@ -775,17 +780,20 @@ async fn attempt_queue(
             match attempt_custom(service, ctx, target, slot, connections, degraded, &mut budget).await {
                 Ok(outcome) => {
                     if let Some(account_id) = custom_account_id.as_deref() {
+                        let clear_model = failed_target.account.as_ref()
+                            .map(|account| cooldown_keys.for_account(account))
+                            .unwrap_or_else(|| cooldown_keys.for_provider(&failed_target.provider));
                         service.route.sticky_bind(
                             &conv_key, &model, &attempt_key, sticky_source, logging::now_ms(),
                             ctx.routing.settings.sticky.ttl_ms().unwrap_or(0), sticky_generation,
                         );
                         service.route.backoff_clear(account_id);
-                        service.route.sink_clear(account_id);
+                        service.route.sink_clear_scoped(account_id, &failed_target.provider, &clear_model);
                     }
                     return Ok(outcome);
                 },
                 Err(error) => {
-                    if ctx.telemetry.replay_guard().blocked() { return Err(error); }
+                    if error.code.as_deref() == Some("privacy_blocked") { return Err(error); }
                     if super::vision_compat::handles_error(ctx, &error) { return Err(error); }
                     // 手动终止优先（与无状态路径同一判定与理由）：不把已受理的
                     // 终止当成「这一轮失败」去顺延下一个账号
@@ -798,7 +806,7 @@ async fn attempt_queue(
                     }
                     let mut error = error;
                     if super::error_policy_finish::finish_failure(service, ctx, provider_ids, &cooldown_keys,
-                        &failed_target, &mut error, &mut tried_ids, &mut switches_left, switch_total) {
+                        &failed_target, &mut error, &mut tried_ids, &mut switches_left, switch_total, sticky) {
                         last_error = Some(error); continue 'accounts;
                     }
                     return Err(error);
@@ -861,23 +869,28 @@ async fn attempt_queue(
             {
                 Ok(outcome) => {
                     if let Some(account_id) = stateful_account_id.as_deref() {
+                        let clear_model = failed_target.account.as_ref()
+                            .map(|account| cooldown_keys.for_account(account))
+                            .unwrap_or_else(|| cooldown_keys.for_provider(provider_id));
                         service.route.sticky_bind(
                             &conv_key, &model, &attempt_key, sticky_source, logging::now_ms(),
                             ctx.routing.settings.sticky.ttl_ms().unwrap_or(0), sticky_generation,
                         );
                         service.route.backoff_clear(account_id);
-                        service.route.sink_clear(account_id);
+                        service.route.sink_clear_scoped(account_id, provider_id, &clear_model);
+                        cap_cleared(
+                            service,
+                            &failed_target,
+                            &clear_model,
+                            &limit_model_label(&model, &clear_model),
+                            &Value::Null,
+                            provider_id,
+                        ).await;
                     }
                     return Ok(crate::server::core::plugin_host::hold_adapter(outcome, adapter_handle));
                 },
                 Err(error) => {
-                    if ctx.telemetry.replay_guard().blocked() { return Err(error); }
-                    if super::vision_compat::handles_error(ctx, &error) { return Err(error); }
-                    if matches!(error.code.as_deref(), Some("plugin_busy" | "gateway_busy" | "account_busy" | "plugin_resource_limit"
-                        | "plugin_protocol_error" | "plugin_trap" | "plugin_response_started" | "web_tools_invalid_request")) { return Err(error); }
-                    let account_unavailable = matches!(error.code.as_deref(),
-                        Some("account_model_unavailable" | "account_model_permissions_unknown"));
-                    if ctx.images.is_some() && !account_unavailable { return Err(error); }
+                    if error.code.as_deref() == Some("privacy_blocked") { return Err(error); }
                     // 手动终止优先（与无状态 / 自定义两条路径同一判定与理由）：
                     // 会话式这一轮已经结束，但用户要的是终止 —— 不把它当成
                     // 普通失败去顺延下一个账号（那会把终止拖成另一轮转发）
@@ -888,14 +901,32 @@ async fn attempt_queue(
                         );
                         return Err(cancellation::cancelled_error());
                     }
-                    if stateful_account_id.is_some() {
+                    if matches!(error.code.as_deref(), Some("plugin_busy" | "gateway_busy" | "account_busy" | "plugin_resource_limit"
+                        | "plugin_protocol_error" | "plugin_trap" | "plugin_response_started" | "web_tools_invalid_request")) {
+                        super::error_policy_finish::forget_sticky(service, ctx, sticky, Some(&attempt_key));
+                        return Err(error);
+                    }
+                    if super::vision_compat::handles_error(ctx, &error) { return Err(error); }
+                    if matches!(error.conversation_class, Some(UpstreamErrorClass::TokenExpired { .. }))
+                        && !adapter.supports_refresh()
+                    {
+                        if let Some(account_id) = stateful_account_id.as_deref() {
+                            if !crate::server::core::blocking::in_place(|| service.store.needs_relogin(account_id)) {
+                                crate::server::core::blocking::in_place(|| service.store.set_needs_relogin(
+                                    account_id,
+                                    Some("上游拒绝了这个登录态（会话已失效）"),
+                                ));
+                            }
+                        }
+                    }
+                    if stateful_account_id.is_some() && !ctx.telemetry.replay_guard().blocked() {
                         if !tried_ids.contains(&attempt_key) {
                             tried_ids.push(attempt_key.clone());
                         }
                     }
                     let mut error = error;
                     if super::error_policy_finish::finish_failure(service, ctx, provider_ids, &cooldown_keys,
-                        &failed_target, &mut error, &mut tried_ids, &mut switches_left, switch_total) {
+                        &failed_target, &mut error, &mut tried_ids, &mut switches_left, switch_total, sticky) {
                         last_error = Some(error); continue 'accounts;
                     }
                     return Err(error);
@@ -967,12 +998,16 @@ async fn attempt_queue(
                         session = fresh;
                     }
                 }
-                Err(error) if ctx.telemetry.replay_guard().blocked() => return Err(error),
+                Err(error) if ctx.telemetry.replay_guard().blocked() => {
+                    super::error_policy_finish::forget_sticky(service, ctx, sticky, Some(&attempt_key));
+                    return Err(error);
+                }
                 Err(error) if crate::server::core::providers::subscriptions::contains(provider_id) => {
                     let name = account_label(target.account.as_ref(), &account_id, &session);
                     ctx.telemetry.note_attempt(Some(&account_id), &name, provider_id);
                     ctx.telemetry.note_attempt_started(provider_id, &name);
                     ctx.telemetry.finish_last_attempt(Some(i64::from(error.status_code)), Some(&error.message));
+                    super::error_policy_finish::forget_sticky(service, ctx, sticky, Some(&attempt_key));
                     return Err(error);
                 }
                 Err(error) => logging::verbose(
@@ -1066,7 +1101,13 @@ async fn attempt_queue(
             let cache_key = (provider_id, account_pool.clone(), selected_model.clone(), degraded);
             if !send_cache.contains_key(&cache_key) {
                 let built = if let Some(native) = subscription_native {
-                    let mut prepared = super::native_payload::prepare(ctx, native, provider_id, target.account.as_ref(), degraded);
+                    let mut prepared = match super::native_payload::prepare(ctx, native, provider_id, target.account.as_ref(), degraded) {
+                        Ok(prepared) => prepared,
+                        Err(error) => {
+                            ctx.telemetry.finish_last_attempt(Some(i64::from(error.status_code)), Some(&error.message));
+                            return Err(error);
+                        }
+                    };
                     let requested = model_of(ctx.body);
                     let wire = crate::server::core::providers::catalog::wire_target_for_provider(&requested, provider_id, target.account.as_ref());
                     if ctx.direct_model.is_none() && target.account.as_ref().and_then(crate::server::core::routing_groups::candidate_model).is_none() {
@@ -1078,7 +1119,13 @@ async fn attempt_queue(
                     }
                     prepared
                 } else {
-                    send_body(ctx, provider_id, target.account.as_ref(), degraded).await
+                    match send_body(ctx, provider_id, target.account.as_ref(), degraded).await {
+                        Ok(send) => send,
+                        Err(error) => {
+                            ctx.telemetry.finish_last_attempt(Some(i64::from(error.status_code)), Some(&error.message));
+                            return Err(error);
+                        }
+                    }
                 };
                 send_cache.insert(cache_key.clone(), built);
             }
@@ -1136,6 +1183,7 @@ async fn attempt_queue(
                         Some(i64::from(error.status_code)),
                         Some(&error.message),
                     );
+                    super::error_policy_finish::forget_sticky(service, ctx, sticky, Some(&attempt_key));
                     // ── 构造期的**本地**失败：这一家还没出本机就发不出去 ──────
                     // 判据是状态码而不是文案（556，见 `readiness` 模块头）：适配器
                     // 在**构造请求时**发现本地前置条件不成立（当前唯一用户是 ZCode
@@ -1157,7 +1205,7 @@ async fn attempt_queue(
                         if account_unavailable || error.status_code == 501 {
                             let mut error = error;
                             if super::error_policy_finish::finish_failure(service, ctx, provider_ids, &cooldown_keys,
-                                &target, &mut error, &mut tried_ids, &mut switches_left, switch_total) {
+                                &target, &mut error, &mut tried_ids, &mut switches_left, switch_total, sticky) {
                                 last_error = Some(error); continue 'accounts;
                             }
                             return Err(error);
@@ -1187,6 +1235,17 @@ async fn attempt_queue(
                     return Err(error);
                 }
             };
+            ctx.telemetry.note_upstream_protocol(match plan.response {
+                crate::server::core::providers::adapter::UpstreamResponse::Chat => "chat_completions",
+                crate::server::core::providers::adapter::UpstreamResponse::Responses => "responses",
+                crate::server::core::providers::adapter::UpstreamResponse::Anthropic => "anthropic",
+                crate::server::core::providers::adapter::UpstreamResponse::AiSdkNdjson => "ai_sdk_ndjson",
+                crate::server::core::providers::adapter::UpstreamResponse::AntigravityGemini => "gemini",
+                crate::server::core::providers::adapter::UpstreamResponse::ChatglmSnapshot => "chatglm_snapshot",
+                crate::server::core::providers::adapter::UpstreamResponse::Images(crate::server::core::providers::images::ImageResponseKind::Openai) => "images",
+                crate::server::core::providers::adapter::UpstreamResponse::Images(crate::server::core::providers::images::ImageResponseKind::Gemini) => "gemini",
+                crate::server::core::providers::adapter::UpstreamResponse::Images(_) => "proprietary",
+            });
             if crate::server::core::providers::subscriptions::native_protocol(provider_id).is_some() {
                 plan.body = strip_internal_fields(&plan.body).into_owned();
             }
@@ -1203,6 +1262,7 @@ async fn attempt_queue(
                         Some(reset),
                     );
                     ctx.telemetry.finish_last_attempt(Some(429), Some(&error.message));
+                    super::error_policy_finish::forget_sticky(service, ctx, sticky, Some(&attempt_key));
                     if !tried_ids.contains(&attempt_key) {
                         tried_ids.push(attempt_key.clone());
                     }
@@ -1344,7 +1404,7 @@ async fn attempt_queue(
                                 .breaker_success(account_id, route_settings.breaker_success_threshold);
                         }
                         service.route.backoff_clear(account_id);
-                        service.route.sink_clear(account_id);
+                        service.route.sink_clear_scoped(account_id, provider_id, &wire_model);
                         // 这次转发成功 = 账号的登录态**此刻确实可用**：清掉可能
                         // 存在的「需要重新登录」标记（用户可能已经在别处重新登录
                         // 过，或者之前那次 401 是上游抖动）。
@@ -1396,6 +1456,9 @@ async fn attempt_queue(
                 Err(failure) => {
                     if ctx.telemetry.replay_guard().blocked() {
                         ctx.telemetry.finish_last_attempt(Some(i64::from(failure.error.status_code)), Some(&failure.error.message));
+                        if !ctx.telemetry.is_cancelled() {
+                            super::error_policy_finish::forget_sticky(service, ctx, sticky, Some(&attempt_key));
+                        }
                         return Err(failure.error);
                     }
                     // ── 手动终止优先于一切重试动作 ────────────────────────
@@ -1416,23 +1479,27 @@ async fn attempt_queue(
                         return Err(failure.error);
                     }
                     if let Some(account_id) = target.account_id.as_deref() {
-                        if failure.policy.suspend_account {
-                            let _ = crate::server::core::blocking::in_place(|| {
-                                service.store.suspend_upstream_account(account_id, &failure.policy.reason)
-                            });
-                        } else if failure.stop {
-                            if let Some(until) = failure.policy.account_cooldown_until {
-                                let _ = crate::server::core::blocking::in_place(|| {
-                                    service.store.cooldown_upstream_account(account_id, until, &failure.policy.reason)
-                                });
-                            }
-                        }
+                        let cooldown_until = if !failure.policy.suspend_account && failure.stop {
+                            failure.policy.account_cooldown_until
+                        } else {
+                            None
+                        };
+                        super::error_policy_finish::persist_account_action(
+                            &service.store,
+                            account_id,
+                            failure.policy.suspend_account,
+                            cooldown_until,
+                            &failure.policy.reason,
+                        );
                     }
                     if ctx.telemetry.replay_guard().blocked() || failure.stop {
                         ctx.telemetry.finish_last_attempt(
                             Some(i64::from(failure.error.status_code)),
                             Some(&failure.error.message),
                         );
+                        if !ctx.telemetry.is_cancelled() {
+                            super::error_policy_finish::forget_sticky(service, ctx, sticky, Some(&attempt_key));
+                        }
                         return Err(failure.error);
                     }
                     // ── 动作 2：token 失效 → 刷新后同一账号重试一次 ──────
@@ -1484,7 +1551,10 @@ async fn attempt_queue(
                                 service, provider_id, target.account_id.as_deref(),
                             ).await {
                                 let delay = host_rule.retry_delay(0);
-                                if !budget.take_retry(delay) { return Err(failure.error); }
+                                if !budget.take_retry(delay) {
+                                    super::error_policy_finish::forget_sticky(service, ctx, sticky, Some(&attempt_key));
+                                    return Err(failure.error);
+                                }
                                 ctx.telemetry.note_attempt_retry("登录凭证已刷新，在原账号重试一次", Some(401), delay);
                                 super::error_policy_send::sleep_or_cancel(ctx.telemetry, delay).await;
                                 session = fresh;
@@ -1556,10 +1626,9 @@ async fn attempt_queue(
                         Some(i64::from(failure.error.status_code)),
                         Some(&failure.error.message),
                     );
-                    if ctx.telemetry.replay_guard().blocked() { return Err(failure.error); }
                     let mut error = failure.error;
                     if super::error_policy_finish::finish_failure(service, ctx, provider_ids, &cooldown_keys,
-                        &target, &mut error, &mut tried_ids, &mut switches_left, switch_total) {
+                        &target, &mut error, &mut tried_ids, &mut switches_left, switch_total, sticky) {
                         last_error = Some(error); continue 'accounts;
                     }
                     return Err(error);
@@ -1664,7 +1733,7 @@ async fn attempt_queue(
                 super::error_policy::attach(&mut error, &decision);
                 ctx.telemetry.finish_last_attempt(Some(i64::from(error.status_code)), Some(&error.message));
                 if super::error_policy_finish::finish_failure(service, ctx, provider_ids, &cooldown_keys,
-                    &target, &mut error, &mut tried_ids, &mut switches_left, switch_total) {
+                    &target, &mut error, &mut tried_ids, &mut switches_left, switch_total, sticky) {
                     last_error = Some(error); continue 'accounts;
                 }
                 return Err(error);
@@ -1989,10 +2058,16 @@ async fn attempt_custom(
     // **即将发送**。`send_body` 对自定义 id 是零改写（它的模型名改写只认
     // modelRules），处理结果就是「提示词/脱敏后的客户端请求体」—— 自定义
     // 语义的改写（映射 alias → 真名、思考等级）在 forward 里做。
-    let native = if super::native_payload::eligible(ctx, &provider_id)? { ctx.native } else { None };
-    let send = match native {
+    let native = if super::native_payload::eligible(ctx, &provider_id, target.account.as_ref())? { ctx.native } else { None };
+    let send = match match native {
         Some(native) => super::native_payload::prepare(ctx, native, &provider_id, target.account.as_ref(), degraded),
         None => send_body(ctx, &provider_id, target.account.as_ref(), degraded).await,
+    } {
+        Ok(send) => send,
+        Err(error) => {
+            ctx.telemetry.finish_last_attempt(Some(i64::from(error.status_code)), Some(&error.message));
+            return Err(error);
+        }
     };
     // 「上游模型」列以**真名**为准：send_body 对自定义 id 是零改写（它记的
     // 是请求名），真名的解析与改写发生在 forward 内部 —— 这里按同源解析
@@ -2187,8 +2262,9 @@ async fn attempt_custom(
 /// 选路仍然共用 —— 全局队列选到 CatPaw 的账号时才进入本函数。
 ///
 /// ── 在途槽位（去重队列）─────────────────────────────────────
-/// 无状态路径把槽位交给 `ForwardStream`；有状态路径把同一个凭证包进
-/// [`SlotHoldingStream`]，「槽位占到响应体发完」的语义在两家形态上一致。
+/// 无状态路径把槽位交给 `ForwardStream`；本路径的标准 Chat 流同样交由
+/// `ForwardStream`，原生透传流（`Native`）则由 [`SlotHoldingStream`] 持槽，
+/// 「槽位占到响应体发完」的语义在各形态上一致。
 /// 账号级连接计数（`connections`）与它同一处理：成功转为流式时一同移交给流。
 async fn attempt_stateful(
     service: &UpstreamService,
@@ -2244,7 +2320,7 @@ async fn attempt_stateful(
     // `degraded` 由调用方（账号循环）给出：本路径**没有**就地补救（有状态
     // provider 一次转发就是一个会话轮次，没有「换提示词重发」这一步），
     // 但降级期内（状态机已生效）首发的提示词也要跟着换。
-    let send = send_body(ctx, provider_id, target.account.as_ref(), degraded).await;
+    let send = send_body(ctx, provider_id, target.account.as_ref(), degraded).await?;
     // 工具失败标记由实际出站桥接消费，不能提前清掉。
     let web_tools = crate::server::config::web_tools::enabled() && adapter.list_models().iter()
         .any(|model| super::web_tools::Profile::from_model(model).is_some());
@@ -2299,7 +2375,13 @@ async fn attempt_stateful(
         crate::server::core::plugin_host::script::native::protocol(provider_id, wire_model) == Some(native.protocol)
             && native.protocol != crate::server::core::protocol::native::WireProtocol::Chat
     }) {
-        let prepared = super::native_payload::prepare(ctx, native, provider_id, target.account.as_ref(), degraded);
+        let prepared = match super::native_payload::prepare(ctx, native, provider_id, target.account.as_ref(), degraded) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                ctx.telemetry.finish_last_attempt(Some(i64::from(error.status_code)), Some(&error.message));
+                return Err(error);
+            }
+        };
         crate::server::core::plugin_host::script::native::forward(provider_id,
             target.account_id.as_deref().unwrap_or(""), prepared.body.into_owned(), ctx.client_headers,
             target.proxy.clone(), native.protocol, &model, ctx.stream, ctx.telemetry).await
@@ -2337,20 +2419,25 @@ async fn attempt_stateful(
             // 不带错误 —— 前端把它渲染成「成功」（无状态码）。
             ctx.telemetry.finish_last_attempt(None, None);
             // 会话适配器只收到上游真名；客户端别名由外层可信请求体恢复。
+            // 插件路径返回的 Chat SSE 统一经由 `ForwardStream` 做 reasoning 合并、保活换行剥除
+            // 与 model 回写（包括 DeepSeek 网页等有状态插件，避免逐词分片在客户端碎成多段），
+            // 与无状态路径及非流式聚合同口径；`Native` 透传流仍落到下方的 `attach_slot`。
+            let mut response_policy = frame_policy_of(adapter, &model);
+            if ctx.routing.group.is_some() {
+                response_policy.rewrite = Some(super::sse::ModelRewrite { requested: model.clone() });
+            }
             let outcome = match outcome {
-                ForwardOutcome::Stream { status, stream } if adapter.sse_model_rewrite() || ctx.routing.group.is_some() => {
+                ForwardOutcome::Stream { status, stream } => {
                     return Ok(ForwardOutcome::Stream {
                         status,
                         stream: Box::new(super::ForwardStream::from_translated(
                             Box::pin(stream), slot.take(), connections.handoff(),
                             ctx.telemetry.clone(),
-                            super::sse::FramePolicy::with_rewrite(Some(super::sse::ModelRewrite {
-                                requested: model,
-                            })),
+                            response_policy,
                         )),
                     });
                 }
-                ForwardOutcome::Completion { mut body } if adapter.sse_model_rewrite() || ctx.routing.group.is_some() => {
+                ForwardOutcome::Completion { mut body } if response_policy.rewrite.is_some() => {
                     if let Some(current) = body.get_mut("model").filter(|value| value.as_str() != Some(model.as_str())) {
                         *current = Value::String(model);
                     }
@@ -2464,8 +2551,9 @@ async fn cap_cleared(
     let id = account_id.to_string();
     let wire_model = model.to_string();
     let cleared = crate::server::core::blocking::run(move || {
-        store.clear_policy_cooldown(&id, &wire_model);
-        store.clear_rate_limit(&id, &wire_model)
+        let policy = store.clear_policy_cooldown(&id, &wire_model);
+        let model_limit = store.clear_rate_limit(&id, &wire_model);
+        policy || model_limit
     }).await;
     if !matches!(cleared, Ok(true)) {
         return;
@@ -2539,7 +2627,7 @@ fn frame_policy_of(adapter: &dyn ProviderAdapter, model: &str) -> super::sse::Fr
 async fn send_with_retry(
     adapter: &dyn ProviderAdapter, transport: &TransportRequest, budget: &mut RetryBudget,
     capture: Option<&crate::server::core::debug_traffic::TrafficCapture>,
-    telemetry: &Arc<super::usage::RequestTelemetry>, _degraded: bool,
+    telemetry: &std::sync::Arc<super::usage::RequestTelemetry>, _degraded: bool,
     images: Option<crate::server::core::providers::images::ImageResponseKind>,
     network: Option<&crate::server::core::providers::policy::NetworkPolicy>,
 ) -> Result<super::images::ImageResponse, OutboundFailure> {

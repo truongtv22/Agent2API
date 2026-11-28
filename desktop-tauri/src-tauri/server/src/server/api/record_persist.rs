@@ -1,6 +1,6 @@
 use crate::server::core::upstream::usage;
 use crate::server::logging;
-use crate::server::request_stats::{AttemptDetail, LimiterEvent, NewRequestEntry, RetryEvent, SensitiveHit};
+use crate::server::request_stats::{AttemptDetail, LimiterEvent, NewRequestEntry, PrivacyHit, RetryEvent, SensitiveHit};
 
 use super::pipeline::{truncate_chars, RecordContext, ERROR_SUMMARY_CHARS};
 
@@ -40,6 +40,17 @@ pub(super) fn stored_sensitive_hits(list: &[usage::SensitiveHit]) -> Vec<Sensiti
     }).collect()
 }
 
+pub(super) fn stored_privacy_hits(list: &[usage::PrivacyHit]) -> Vec<PrivacyHit> {
+    list.iter()
+        .map(|hit| PrivacyHit {
+            kind: hit.kind.clone(),
+            count: hit.count,
+            action: hit.action.clone(),
+            restored: hit.restored,
+        })
+        .collect()
+}
+
 pub fn record_entry(context: &RecordContext, fallback_error: Option<String>) {
     crate::server::core::blocking::in_place(|| persist(context, fallback_error));
 }
@@ -74,8 +85,11 @@ fn persist(context: &RecordContext, fallback_error: Option<String>) {
     entry.upstream_model = snapshot.upstream_model;
     entry.client_reasoning = context.client_reasoning.clone();
     entry.upstream_reasoning = snapshot.upstream_reasoning;
+    entry.client_protocol = context.client_protocol.clone();
+    entry.upstream_protocol = snapshot.upstream_protocol;
     entry.attempt_details = stored_attempt_details(&snapshot.attempts_detail);
     entry.sensitive_hits = stored_sensitive_hits(&snapshot.sensitive_hits);
+    entry.privacy_hits = stored_privacy_hits(&snapshot.privacy_hits);
     entry.route = snapshot.route.unwrap_or(serde_json::Value::Null);
     entry.is_test = context.is_test;
     entry.source = context.source.clone();
@@ -84,6 +98,8 @@ fn persist(context: &RecordContext, fallback_error: Option<String>) {
     entry.completion_tokens = snapshot.completion_tokens;
     entry.total_tokens = snapshot.total_tokens;
     entry.cache_read_tokens = snapshot.cache_read_tokens;
+    entry.cache_creation_tokens = snapshot.cache_creation_tokens;
+    entry.cache_creation_1h_tokens = snapshot.cache_creation_1h_tokens;
     entry.credit = snapshot.credit;
 
     // 限额沿用上游实际消耗，不能改用失败清零后的报表读数。

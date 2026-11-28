@@ -82,6 +82,7 @@ mod mutations;
 pub(crate) mod plugin_task_grants;
 pub(crate) use mutations::{try_update_raw_field, try_update_raw_fields};
 pub(crate) mod parse;
+mod privacy_config;
 pub(crate) mod routing_groups;
 mod routing_profiles;
 pub(crate) mod routing_workspace;
@@ -95,9 +96,10 @@ pub use account_sort::{
     AddedSortDirection, BalanceSortDirection, CreditSortDirection,
 };
 pub use assistant_config::*;
+pub use privacy_config::{save_privacy_settings, PrivacySaveError, KEY_PRIVACY_REDACTION};
 pub use sanitize_config::{
-    set_sanitize_settings, SanitizePatch, SanitizeSettings, KEY_SANITIZE_PROVIDERS,
-    KEY_SANITIZE_RULES, MAX_SANITIZE_PROVIDERS,
+    default_sanitize_providers, set_sanitize_settings, SanitizePatch, SanitizeSettings,
+    KEY_SANITIZE_PROVIDERS, KEY_SANITIZE_RULES, MAX_SANITIZE_PROVIDERS,
 };
 pub use routing_groups::{RoutingGroup, RoutingMember};
 pub use routing_profiles::{
@@ -195,6 +197,7 @@ pub struct RuntimeConfig {
     debug_mode: bool,
     /// 规则在配置读取 / 保存时编译，请求间共享，同一次转发使用完整快照。
     sanitize: SanitizeSettings,
+    privacy: privacy_config::PrivacyConfigSnapshot,
     /// 开发者角色兼容开关（设置页「网关 → 开发者角色兼容」）。
     ///
     /// 与 `sanitize_fingerprints` 同一理由：转发层**每次发送前**都要判一次
@@ -619,6 +622,7 @@ fn build(raw: Map<String, Value>) -> RuntimeConfig {
         // 「写坏回落」同一取向 —— 这个开关控制是否把凭据落盘，宁可少采
         debug_mode: raw.get(KEY_DEBUG_MODE).and_then(Value::as_bool).unwrap_or(false),
         sanitize: sanitize_config::from_raw(&raw),
+        privacy: privacy_config::from_raw(&raw),
         // 只有字面 `false` 算关闭：**默认开**（缺失 → true）。改写语义无损
         // （developer 与 system 在 OpenAI 语义上等价），而默认关会让发 developer
         // 角色的客户端（新版 OpenAI SDK、Claude Code 等）一上来就撞不认识该角色
@@ -984,14 +988,7 @@ pub fn init(db: Option<Db>) -> RuntimeConfig {
         true
     });
     let _ = DB.set(db);
-    let snapshot = build(read_raw());
-    crate::server::core::providers::catalog::invalidate();
-    if plugin_task_grants::publish(snapshot.clone()) {
-        model_key_source::published(&snapshot, true);
-    } else {
-        model_key_source::fail_closed();
-    }
-    crate::server::core::providers::catalog::invalidate();
+    let (snapshot, _) = publish_reload_locked(read_raw(), true);
     snapshot
 }
 
@@ -1007,17 +1004,60 @@ pub fn init(db: Option<Db>) -> RuntimeConfig {
 /// 没有任何旧文件时不必多读一次库。
 pub fn reload() -> RuntimeConfig {
     let _update = plugin_task_grants::update_lock();
+    let (snapshot, _) = publish_reload_locked(read_raw(), true);
+    snapshot
+}
+
+/// 仅在数据库已初始化且当前可读时从库重载配置并发布全新 Key 代次；
+/// 库不可用时不做任何覆盖，避免回落空旧文件破坏内存配置。
+pub(crate) fn try_reload_from_db() -> bool {
+    let _update = plugin_task_grants::update_lock();
+    let Some(raw) = snapshot_from_db() else {
+        return false;
+    };
+    let (_, published) = publish_reload_locked(raw, true);
+    published
+}
+
+fn snapshot_from_db() -> Option<Map<String, Value>> {
+    let db = db()?;
+    let (raw, migrated) = sql::read_snapshot(&db)?;
+    Some(if migrated { raw } else { merge_legacy(raw) })
+}
+
+fn publish_reload_locked(
+    raw: Map<String, Value>,
+    clear_replacement: bool,
+) -> (RuntimeConfig, bool) {
     if CONFIG_UPDATE_LOCK.is_poisoned() { model_key_source::fail_closed(); }
-    model_key_source::before_reload();
-    plugin_task_grants::before_reload();
-    let snapshot = build(read_raw());
+    if clear_replacement {
+        model_key_source::before_reload();
+        plugin_task_grants::before_reload();
+    }
+    let snapshot = build(raw);
     crate::server::core::providers::catalog::invalidate();
-    if plugin_task_grants::publish(snapshot.clone()) {
-        model_key_source::published(&snapshot, true);
+    let published = plugin_task_grants::publish(snapshot.clone());
+    if published {
+        CONFIG_UPDATE_LOCK.clear_poison();
+        model_key_source::republish_from_db(&snapshot, clear_replacement);
     } else {
         model_key_source::fail_closed();
     }
     crate::server::core::providers::catalog::invalidate();
+    (snapshot, published)
+}
+
+pub(super) fn write_snapshot_or_recover() -> Option<RuntimeConfig> {
+    if CONFIG_UPDATE_LOCK.is_poisoned() || model_key_source::is_failed() {
+        model_key_source::fail_closed();
+        if let Some(raw) = snapshot_from_db() {
+            let (_, _) = publish_reload_locked(raw, false);
+        }
+    }
+    let snapshot = plugin_task_grants::write_snapshot();
+    if snapshot.is_none() {
+        model_key_source::fail_closed();
+    }
     snapshot
 }
 
@@ -1314,9 +1354,7 @@ where
     let _usage_guard = crate::server::core::usage_query::config::lock();
     // 读改写必须串行，否则两个模型的独立配置会互相覆盖。
     let _update_guard = plugin_task_grants::update_lock();
-    if CONFIG_UPDATE_LOCK.is_poisoned() { model_key_source::fail_closed(); }
-    let Some(mut next) = plugin_task_grants::write_snapshot() else {
-        model_key_source::fail_closed();
+    let Some(mut next) = write_snapshot_or_recover() else {
         return false;
     };
     let previous = next.clone();
@@ -2706,41 +2744,102 @@ mod auto_continue_tests {
     ///     重启后读侧按「类型不符」回落默认 —— 用户会以为设置没保存住。
     #[test]
     fn the_setters_write_the_backup_and_the_snapshot_together() {
-        let _guard = hold_config();
-        // 起点固定：先回到出厂态，免得别的用例留下的状态改变这里的判据
-        let _ = set_auto_continue_patch(AutoContinuePatch {
-            enabled: Some(false),
-            max_rounds: Some(DEFAULT_AUTO_CONTINUE_MAX_ROUNDS),
-        });
+        crate::test_support::isolated(
+            concat!(module_path!(), "::the_setters_write_the_backup_and_the_snapshot_together"),
+            || {
+                let _guard = hold_config();
+                init(None);
+                // 起点固定：先回到出厂态，免得别的用例留下的状态改变这里的判据
+                let _ = set_auto_continue_patch(AutoContinuePatch {
+                    enabled: Some(false),
+                    max_rounds: Some(DEFAULT_AUTO_CONTINUE_MAX_ROUNDS),
+                });
 
-        let saved = set_auto_continue(true);
-        assert_eq!(saved, db().is_some(), "返回值只该由「落库成不成功」决定（测试进程里没有库）");
-        assert!(auto_continue(), "开关必须能被在线打开（轻量读取走的是解析字段）");
-        assert_eq!(current().raw()[KEY_AUTO_CONTINUE], json!(true), "底稿里必须带上这一项，否则写盘写不出它");
-        assert!(current().auto_continue(), "快照 getter 与轻量读取必须是同一个值");
+                let saved = set_auto_continue(true);
+                assert_eq!(saved, db().is_some(), "返回值只该由「落库成不成功」决定（测试进程里没有库）");
+                assert!(auto_continue(), "开关必须能被在线打开（轻量读取走的是解析字段）");
+                assert_eq!(current().raw()[KEY_AUTO_CONTINUE], json!(true), "底稿里必须带上这一项，否则写盘写不出它");
+                assert!(current().auto_continue(), "快照 getter 与轻量读取必须是同一个值");
+                assert_eq!(
+                    auto_continue_rounds_from(current().raw()),
+                    DEFAULT_AUTO_CONTINUE_MAX_ROUNDS,
+                    "只动开关不许把上限一并固化成默认之外的值"
+                );
+
+                set_auto_continue_max_rounds(AUTO_CONTINUE_MAX_ROUNDS);
+                assert_eq!(auto_continue_max_rounds(), AUTO_CONTINUE_MAX_ROUNDS, "上限必须能被在线收到边界值");
+                assert_eq!(current().raw()[KEY_AUTO_CONTINUE_MAX_ROUNDS], json!(8), "底稿里要落成一个 JSON 数字");
+                assert!(auto_continue(), "改上限时开关必须保持原样（部分更新不是整份替换）");
+
+                // 两项一起写（PUT 的形状）：一次 update 就该把两项都对齐
+                set_auto_continue_patch(AutoContinuePatch {
+                    enabled: Some(false),
+                    max_rounds: Some(AUTO_CONTINUE_MIN_ROUNDS),
+                });
+                assert!(!auto_continue());
+                assert_eq!(auto_continue_max_rounds(), AUTO_CONTINUE_MIN_ROUNDS);
+
+                // 复位出厂态：别把「开着 + 1 轮」留给后面的用例（尤其留给续写那条链）
+                let _ = set_auto_continue_patch(AutoContinuePatch {
+                    enabled: Some(false),
+                    max_rounds: Some(DEFAULT_AUTO_CONTINUE_MAX_ROUNDS),
+                });
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod retry_and_error_policy_tests {
+    use super::*;
+    use super::error_policy_types::{ErrorAction, ErrorKind, ErrorSettings, MAX_SWITCHES};
+    use serde_json::json;
+
+    #[test]
+    fn defaults_keep_transient_resends_and_raise_switch_limit() {
+        let retry = RetrySettings::default();
+        assert_eq!(retry.count, 3);
+        assert_eq!(retry.account_switch_count, 32);
+
+        let settings = ErrorSettings::default();
+        assert_eq!(settings.resends, 3);
+        assert_eq!(settings.switches, 32);
         assert_eq!(
-            auto_continue_rounds_from(current().raw()),
-            DEFAULT_AUTO_CONTINUE_MAX_ROUNDS,
-            "只动开关不许把上限一并固化成默认之外的值"
+            settings.resolve(ErrorKind::Transient, 502, "", "*", "*").action,
+            ErrorAction::RetryThenSwitch,
         );
 
-        set_auto_continue_max_rounds(AUTO_CONTINUE_MAX_ROUNDS);
-        assert_eq!(auto_continue_max_rounds(), AUTO_CONTINUE_MAX_ROUNDS, "上限必须能被在线收到边界值");
-        assert_eq!(current().raw()[KEY_AUTO_CONTINUE_MAX_ROUNDS], json!(8), "底稿里要落成一个 JSON 数字");
-        assert!(auto_continue(), "改上限时开关必须保持原样（部分更新不是整份替换）");
+        assert_eq!(MAX_SWITCHES, 100);
+        let mut at_max = ErrorSettings::default();
+        at_max.switches = MAX_SWITCHES;
+        assert!(at_max.validate().is_ok());
+        let mut over_max = at_max;
+        over_max.switches = MAX_SWITCHES + 1;
+        assert!(over_max.validate().is_err());
+    }
 
-        // 两项一起写（PUT 的形状）：一次 update 就该把两项都对齐
-        set_auto_continue_patch(AutoContinuePatch {
-            enabled: Some(false),
-            max_rounds: Some(AUTO_CONTINUE_MIN_ROUNDS),
-        });
-        assert!(!auto_continue());
-        assert_eq!(auto_continue_max_rounds(), AUTO_CONTINUE_MIN_ROUNDS);
+    #[test]
+    fn user_configured_switch_limit_is_preserved_and_bounded_to_100() {
+        let empty = build(Map::new());
+        assert_eq!(empty.retry.account_switch_count, 32);
+        assert_eq!(empty.error_policy.settings.switches, 32);
 
-        // 复位出厂态：别把「开着 + 1 轮」留给后面的用例（尤其留给续写那条链）
-        let _ = set_auto_continue_patch(AutoContinuePatch {
-            enabled: Some(false),
-            max_rounds: Some(DEFAULT_AUTO_CONTINUE_MAX_ROUNDS),
-        });
+        let mut custom = Map::new();
+        custom.insert(KEY_RETRY_ACCOUNT_SWITCH_COUNT.to_string(), json!(5));
+        let kept = build(custom);
+        assert_eq!(kept.retry.account_switch_count, 5);
+        assert_eq!(kept.error_policy.settings.switches, 5);
+
+        let mut at_100 = Map::new();
+        at_100.insert(KEY_RETRY_ACCOUNT_SWITCH_COUNT.to_string(), json!(100));
+        let max_cfg = build(at_100);
+        assert_eq!(max_cfg.retry.account_switch_count, 100);
+        assert_eq!(max_cfg.error_policy.settings.switches, 100);
+
+        let mut over_100 = Map::new();
+        over_100.insert(KEY_RETRY_ACCOUNT_SWITCH_COUNT.to_string(), json!(101));
+        let fallback_cfg = build(over_100);
+        assert_eq!(fallback_cfg.retry.account_switch_count, 32);
+        assert_eq!(fallback_cfg.error_policy.settings.switches, 32);
     }
 }

@@ -118,6 +118,7 @@ function logComponent(component: string, t: Translate): string {
     case 'Maintenance': return t('系统维护')
     case 'Update': return t('软件版本检查')
     case 'Plugin': return t('插件')
+    case 'LocalDirect': return t('本机采集')
     default: return component
   }
 }
@@ -125,6 +126,12 @@ function logComponent(component: string, t: Translate): string {
 export function logSource(entry: LogEntry, t: Translate): string {
   return logText(entry, 'pluginName') || logText(entry, 'providerLabel') || logText(entry, 'provider')
     || logComponent(logText(entry, 'component'), t) || logCategory(entry.category, t)
+}
+
+function pluginShutdownState(entry: LogEntry): 'normal' | 'remote_unknown' | 'failed' {
+  if (entry.level === 'warn' || entry.level === 'error') return 'failed'
+  if (entry.data?.localExited !== true) return 'failed'
+  return (logNumber(entry, 'remoteUnknown') ?? 0) > 0 ? 'remote_unknown' : 'normal'
 }
 
 export function logSummary(entry: LogEntry, t: Translate): string {
@@ -157,7 +164,12 @@ export function logSummary(entry: LogEntry, t: Translate): string {
     case 'plugin.failure': return t('插件暂时无法使用')
     case 'plugin.exit': return t('插件进程已退出')
     case 'plugin.recovered': return t('插件已恢复运行')
-    case 'plugin.shutdown': return t('插件未能正常停止')
+    case 'plugin.shutdown': {
+      const state = pluginShutdownState(entry)
+      if (state === 'normal') return t('插件已停止')
+      if (state === 'remote_unknown') return t('插件已停止，远端状态未确认')
+      return t('插件未能正常停止')
+    }
   }
   const summary = logText(entry, 'summary') || (entry.message || '').replace(/^(?:\[[^\]]+\]\s*)+/, '')
   switch (summary) {
@@ -264,7 +276,11 @@ export function logAdvice(entry: LogEntry, t: Translate): string {
       default: return t('请在插件页查看加载诊断，确认原因后重新加载。')
     }
   }
-  if (['plugin.failure', 'plugin.exit', 'plugin.shutdown'].includes(action)) {
+  if (action === 'plugin.shutdown') {
+    return pluginShutdownState(entry) === 'failed'
+      ? t('请在插件页查看加载诊断，确认原因后重新加载。') : ''
+  }
+  if (['plugin.failure', 'plugin.exit'].includes(action)) {
     return t('请在插件页查看加载诊断，确认原因后重新加载。')
   }
   return ''

@@ -1,6 +1,8 @@
 import * as React from 'react'
 import { Alert, Button, Input, Label, Spinner } from '@ui'
 import type { LoginRequest } from './plugin-login-interaction'
+import { useLoginNoAutoOpen } from './login-browser-prefs'
+import { PluginLoginExternalLink } from './plugin-login-external-link'
 
 export type ManagedInteraction = {
   type: 'managed'
@@ -15,7 +17,7 @@ export type ManagedInteraction = {
   expiresAt: number
   remainingMs: number
   captcha: null | { engine: 'aliyun'; protocol: 'v2'; configId: string; prefix: string; sceneId: string; region: string }
-  browser: null | { url: string; browserMode: 'external'; manualCallback: boolean; callbackInput: 'url' }
+  browser: null | { url: string; browserMode: 'external' | 'embedded'; manualCallback: boolean; callbackInput: 'url' }
 }
 export type ManagedLoginScope = {
   provider: string
@@ -70,7 +72,8 @@ export function readManagedLoginWait(raw: unknown, owner?: ManagedLoginWaitOwner
   const envelope = record(raw) ? raw : undefined
   const data = envelope && record(envelope.data) ? envelope.data : undefined
   const payload = envelope && record(envelope.payload) ? envelope.payload : data && record(data.payload) ? data.payload : undefined
-  if ([envelope, data, payload].some(item => item && (item.ok === false || item.success === false))) {
+  const savedOutcome = value?.phase === 'saved' || value?.saved === true
+  if ([envelope, data, payload].some(item => item && (item.success === false || savedOutcome && item.ok === false))) {
     throw new Error('conflicting_managed_login_envelope')
   }
   if (!value || !managedId(value.provider, 128) || !managedId(value.flow)
@@ -152,9 +155,9 @@ export function readManagedInteraction(value: unknown, flow: string, scope: Mana
   }
   if (value.browser !== null) {
     const page = value.browser
-    if (!record(page) || page.browserMode !== 'external' || typeof page.manualCallback !== 'boolean' || page.callbackInput !== 'url'
+    if (!record(page) || !['external', 'embedded'].includes(String(page.browserMode)) || typeof page.manualCallback !== 'boolean' || page.callbackInput !== 'url'
       || !managedBrowserUrl(page.url)) throw new Error('invalid_managed_browser')
-    browser = { url: page.url, browserMode: 'external', manualCallback: page.manualCallback, callbackInput: 'url' }
+    browser = { url: page.url, browserMode: page.browserMode as 'external' | 'embedded', manualCallback: page.manualCallback, callbackInput: 'url' }
   }
   if (captcha && browser || value.status === 'ready' && !captcha && !browser) throw new Error('invalid_managed_step')
   return { type: 'managed', id: value.id, provider: scope.provider, flow, methodIndex: scope.methodIndex,
@@ -167,14 +170,12 @@ export const managedStepKey = (step: ManagedInteraction) => JSON.stringify([
   step.provider, step.flow, step.methodIndex, step.id, step.captcha, step.browser,
 ])
 
-const captchaOwners = new Set<symbol>()
-const captchaListeners = new Set<() => void>()
-export const subscribeManagedCaptchaBusy = (listener: () => void) => { captchaListeners.add(listener); return () => { captchaListeners.delete(listener) } }
-export const managedCaptchaBusy = () => captchaOwners.size > 0
+import { isCaptchaBusy, setCaptchaBusy, subscribeCaptchaBusy } from './plugin-captcha-busy'
+
+export const subscribeManagedCaptchaBusy = subscribeCaptchaBusy
+export const managedCaptchaBusy = isCaptchaBusy
 function captchaBusy(owner: symbol, busy: boolean) {
-  if (busy) captchaOwners.add(owner)
-  else captchaOwners.delete(owner)
-  captchaListeners.forEach(listener => listener())
+  setCaptchaBusy(owner, busy)
 }
 
 type BusinessReply = { captchaResult: boolean; bizResult: boolean }
@@ -219,7 +220,7 @@ function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
 }
 
 export function ManagedLoginInteraction({ step, deadline, scope, request, refresh, accept, onSubmitting,
-  attemptedBefore, markAttempted, callbackSubmitted, markCallbackSubmitted, openExternal, t }: {
+  attemptedBefore, markAttempted, captchaAutoStartedBefore = false, markCaptchaAutoStarted, browserOpenedBefore = false, markBrowserOpened, callbackSubmitted, markCallbackSubmitted, openExternal, openEmbedded, t }: {
   step: ManagedInteraction
   deadline: number
   scope: ManagedLoginScope
@@ -229,27 +230,38 @@ export function ManagedLoginInteraction({ step, deadline, scope, request, refres
   onSubmitting(busy: boolean, owner: symbol): void
   attemptedBefore: boolean
   markAttempted(): void
+  captchaAutoStartedBefore?: boolean
+  markCaptchaAutoStarted?: () => void
+  browserOpenedBefore?: boolean
+  markBrowserOpened?: () => void
   callbackSubmitted: boolean
   markCallbackSubmitted(value: boolean): void
   openExternal(url: string): void | Promise<void>
+  openEmbedded?(flow: string, interaction: string): void | Promise<void>
   t: Translate
 }) {
   const [busy, setBusy] = React.useState('')
+  const [opening, setOpening] = React.useState(false)
+  const [noAutoOpen] = useLoginNoAutoOpen()
+  const [externalOpened, setExternalOpened] = React.useState<boolean | undefined>(undefined)
   const [attempted, setAttempted] = React.useState(attemptedBefore)
   const [expired, setExpired] = React.useState(false)
   const [error, setError] = React.useState('')
   const [notice, setNotice] = React.useState('')
+  const [autoOpenNotice, setAutoOpenNotice] = React.useState('')
   const [hasCallback, setHasCallback] = React.useState(false)
   const [callbackSent, setCallbackSent] = React.useState(callbackSubmitted)
   const callbackLocked = React.useRef(callbackSubmitted)
+  const captchaAutoStarted = React.useRef(captchaAutoStartedBefore)
+  const browserOpened = React.useRef(browserOpenedBefore)
   const input = React.useRef<HTMLInputElement>(null)
   const controller = React.useRef<AbortController | null>(null)
   const owner = React.useRef(Symbol(`${scope.key}:${step.id}`))
   const sourceGeneration = React.useRef(managedLoginSourceGeneration())
   const alive = React.useRef(true)
   const used = React.useRef(attemptedBefore)
-  const latest = React.useRef({ step, deadline, scope, request, refresh, accept, onSubmitting, openExternal })
-  latest.current = { step, deadline, scope, request, refresh, accept, onSubmitting, openExternal }
+  const latest = React.useRef({ step, deadline, scope, request, refresh, accept, onSubmitting, openExternal, openEmbedded, noAutoOpen })
+  latest.current = { step, deadline, scope, request, refresh, accept, onSubmitting, openExternal, openEmbedded, noAutoOpen }
   const current = () => alive.current && sourceGeneration.current === managedLoginSourceGeneration()
     && latest.current.scope.current() && performance.now() < latest.current.deadline
   const scopeKey = scope.key
@@ -293,6 +305,26 @@ export function ManagedLoginInteraction({ step, deadline, scope, request, refres
       clearInput()
     }
   }, [step.status, scopeAlive])
+  React.useEffect(() => {
+    if (captchaAutoStarted.current || used.current || attempted || busy || expired || !current()
+      || step.status !== 'ready' || !step.captcha || isCaptchaBusy()) return
+    captchaAutoStarted.current = true
+    markCaptchaAutoStarted?.()
+    void verify()
+  }, [scopeKey, stepKey, step.status, scopeAlive, busy, expired, attempted])
+
+  React.useEffect(() => {
+    if (browserOpened.current || !current() || busy || expired || callbackSent || callbackLocked.current
+      || step.status !== 'ready' || !step.browser || !managedBrowserUrl(step.browser.url)) return
+    browserOpened.current = true
+    markBrowserOpened?.()
+    if (step.browser.browserMode === 'external' && latest.current.noAutoOpen) {
+      setExternalOpened(false)
+      setNotice(t('已生成授权链接（未自动打开浏览器），请复制链接到目标浏览器完成登录。'))
+      return
+    }
+    void open(true)
+  }, [scopeKey, stepKey, step.status, scopeAlive, busy, expired, callbackSent])
 
   async function verify() {
     if (controller.current || used.current || !current() || step.status !== 'ready' || !step.captcha) return
@@ -308,11 +340,11 @@ export function ManagedLoginInteraction({ step, deadline, scope, request, refres
       const api = await untilAborted(loadAliyun(), abort.signal)
       if (!live()) throw aborted()
       if (api.isBusy()) throw new Error('captcha_busy')
-      used.current = true; markAttempted(); setAttempted(true)
       captchaBusy(owner.current, true)
       const result = await untilAborted(api.solve(step.captcha, async param => {
         if (!live() || sent || !text(param, 32768)) return { captchaResult: false, bizResult: false }
         sent = true
+        used.current = true; markAttempted(); setAttempted(true)
         context.onSubmitting(true, owner.current)
         const startedAt = performance.now()
         try {
@@ -339,8 +371,14 @@ export function ManagedLoginInteraction({ step, deadline, scope, request, refres
       if (result.captchaResult && result.bizResult && next.value) {
         context.accept(next.value.step, next.value.startedAt)
       } else setError(t('登录验证结果未确认，请刷新当前步骤；不会自动重发验证凭据。'))
-    } catch {
-      if (current() && !abort.signal.aborted) setError(t('登录验证未完成，请刷新当前步骤后重试。'))
+    } catch (failure) {
+      if (current() && !abort.signal.aborted) {
+        if (failure instanceof Error && failure.name === 'CaptchaCancelledError') {
+          setNotice(t('已取消人机验证，可点击下方按钮重新开始。'))
+        } else {
+          setError(t('登录验证未完成，请刷新当前步骤后重试。'))
+        }
+      }
     } finally {
       context.onSubmitting(false, owner.current)
       captchaBusy(owner.current, false)
@@ -356,7 +394,7 @@ export function ManagedLoginInteraction({ step, deadline, scope, request, refres
     if (!callbackUrl.trim()) return
     try {
       const url = new URL(callbackUrl)
-      if (callbackUrl.length > 8192 || /[\u0000-\u0020\u007f\\]/.test(callbackUrl)
+      if (callbackUrl.length > 32768 || /[\u0000-\u0020\u007f]/.test(callbackUrl)
         || !['http:', 'https:'].includes(url.protocol) || !url.hostname || url.username || url.password) throw new Error()
     } catch { setError(t('请粘贴本次授权完成后的完整回调地址，不要修改其中的参数。')); return }
     const abort = new AbortController()
@@ -387,14 +425,36 @@ export function ManagedLoginInteraction({ step, deadline, scope, request, refres
     }
   }
 
-  async function open() {
-    if (!current() || busy || callbackSent || step.status !== 'ready' || !step.browser || !managedBrowserUrl(step.browser.url)) return
+  async function open(auto = false) {
+    if (!current() || busy || opening || callbackSent || step.status !== 'ready' || !step.browser || !managedBrowserUrl(step.browser.url)) return
+    setOpening(true)
     setError('')
-    try { await latest.current.openExternal(step.browser.url) }
-    catch { if (current()) setError(t('打开授权页失败，请刷新当前步骤后重试。')) }
+    setNotice('')
+    setAutoOpenNotice('')
+    try {
+      if (step.browser.browserMode === 'embedded') {
+        if (!latest.current.openEmbedded) throw new Error('embedded_login_unavailable')
+        await latest.current.openEmbedded(step.flow, step.id)
+      } else {
+        await latest.current.openExternal(step.browser.url)
+        if (current()) setExternalOpened(true)
+      }
+      if (!current()) return
+      setNotice(step.browser.browserMode === 'embedded'
+        ? t('已打开官方授权窗口，请在弹出的窗口中完成登录；如果未看到窗口，可点击下方按钮重新打开。')
+        : t('已打开系统浏览器授权页，请在浏览器中完成登录；如果页面未切换到前台，可切到浏览器查看或复制上方链接。'))
+    }
+    catch {
+      if (!current()) return
+      if (step.browser.browserMode === 'external') setExternalOpened(false)
+      if (auto) setAutoOpenNotice(t('未能自动打开官方授权页，请复制上方链接或手动打开。'))
+      else setError(t('打开授权页失败，请刷新当前步骤后重试。'))
+    } finally {
+      if (alive.current) setOpening(false)
+    }
   }
 
-  const disabled = Boolean(busy) || expired || !scopeAlive || step.status !== 'ready'
+  const disabled = Boolean(busy) || opening || expired || !scopeAlive || step.status !== 'ready'
     || sourceGeneration.current !== managedLoginSourceGeneration()
   return <section className='flex flex-col gap-3 rounded-lg border border-hairline p-3' aria-label={step.title}>
     <h3 className='text-sm font-semibold'>{step.title}</h3>
@@ -403,15 +463,31 @@ export function ManagedLoginInteraction({ step, deadline, scope, request, refres
       <Spinner className='size-3' />{step.status === 'preparing' ? t('正在准备安全登录，请稍候…') : t('正在处理本次登录，请勿重复提交。')}
     </p> : null}
     {step.captcha ? <Button disabled={disabled || attempted} onClick={() => void verify()}>
-      {busy ? <Spinner /> : null}{t('开始登录验证')}
+      {busy ? <Spinner /> : null}{busy ? t('正在进行人机验证…') : t('开始登录验证')}
     </Button> : null}
     {step.browser ? <>
-      <Button variant='outline' disabled={disabled || callbackSent} onClick={() => void open()}>{t('打开官方授权页')}</Button>
+      {autoOpenNotice ? <p role='status' className='text-xs text-muted-foreground'>{autoOpenNotice}</p> : null}
+      {step.browser.browserMode === 'external' ? (
+        <PluginLoginExternalLink
+          id={`managed-auth-url-${step.id}`}
+          url={step.browser.url}
+          browserOpened={externalOpened}
+          opening={opening || disabled || callbackSent}
+          showNoAutoOpen={false}
+          onOpenExternal={disabled || callbackSent ? undefined : () => void open(false)}
+          onCopied={ok => setNotice(ok ? t('授权链接已复制，请粘贴到目标浏览器完成登录。') : t('请手动复制选中的链接'))}
+          t={t}
+        />
+      ) : (
+        <Button variant='outline' disabled={disabled || callbackSent} onClick={() => void open()}>
+          {opening ? <Spinner /> : null}{autoOpenNotice ? t('打开官方授权页') : t('重新打开官方授权页')}
+        </Button>
+      )}
       {step.browser.manualCallback ? <>
         <p className='text-xs text-muted-foreground'>{t('授权完成后如未自动返回，请粘贴本次完整回调地址。打开浏览器不代表登录成功。')}</p>
         <Label>{t('完整回调地址（原样提交）')}
           <Input ref={input} type='password' autoComplete='off' autoCapitalize='none' spellCheck={false}
-            disabled={disabled || callbackSent} maxLength={8192} onChange={event => { setHasCallback(Boolean(event.currentTarget.value)); setError(''); setNotice('') }} />
+            disabled={disabled || callbackSent} maxLength={32768} onChange={event => { setHasCallback(Boolean(event.currentTarget.value)); setError(''); setNotice('') }} />
         </Label>
         <Button variant='outline' disabled={disabled || callbackSent || !hasCallback} onClick={() => void submitCallback()}>
           {busy ? <Spinner /> : null}{t('提交授权回调')}

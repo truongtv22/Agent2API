@@ -34,16 +34,16 @@ use crate::server::{config, logging};
 pub use version::{
     api_base, asset_suffixes, assert_downloadable, compare_versions, desktop_shell,
     installer_kind, installer_suffixes, is_prerelease_version, parse_version, pick_android_apk,
-    pick_asset_by_name, pick_installer, safe_file_name, server_bundle_name, set_desktop_shell,
-    UpdateError, DEFAULT_REPO, MAX_INSTALLER_BYTES, SOURCE_REPO,
+    pick_asset_by_name, pick_installer, pick_ios_ipa, safe_file_name, server_bundle_name,
+    set_desktop_shell, UpdateError, DEFAULT_REPO, MAX_INSTALLER_BYTES, SOURCE_REPO,
 };
 pub use integrity::download_plan;
 
 /// 请求 GitHub 的 UA（Node 版字面量，随项目改名同步）
 const USER_AGENT: &str = "agent2api-local-proxy";
 
-/// 强制更新策略独立于用户的普通版本检查开关，每五分钟刷新一次。
-const INDEX_RETRY_MS: i64 = 5 * 60 * 1000;
+/// 强制更新策略独立于用户的普通版本检查开关，每 60 分钟刷新一次。
+const INDEX_RETRY_MS: i64 = 60 * 60 * 1000;
 
 /// 本应用的当前版本号（编译期取自 Cargo.toml，发布流程与 tauri.conf.json
 /// 同步更新）。壳的 `checkUpdate` 命令用的是运行时 package_info —— 两者常态
@@ -304,6 +304,8 @@ impl UpdateManager {
             // 手机端自行连接官网，不经网关中转安装包。
             // 该版本没挂 apk 时是 null，手机端据此藏起「立即更新」。
             "androidAsset": downloadable(latest.as_ref().and_then(|value| value.get("androidAsset")))
+                .unwrap_or(Value::Null),
+            "iosAsset": downloadable(latest.as_ref().and_then(|value| value.get("iosAsset")))
                 .unwrap_or(Value::Null),
             // ── 容器内更新（Linux / Docker）──────────────────────
             // selfUpdate 说的是「这个部署能不能原地更新」（平台 + 环境开关），

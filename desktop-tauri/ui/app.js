@@ -139,7 +139,7 @@ function applyZoom(percent) {
 // ─── 页面导航 ────────────────────────────────
 
 const PAGE_KEY = 'workbuddy-desktop-page';
-const PAGES = ['assistant', 'overview', 'accounts', 'checkin', 'routing', 'gateway', 'agent', 'tools', 'proxies', 'keys', 'docs', 'logs', 'tasks', 'requests', 'plugins', 'settings'];
+const PAGES = ['assistant', 'overview', 'accounts', 'checkin', 'routing', 'gateway', 'agent', 'tools', 'proxies', 'keys', 'docs', 'logs', 'scheduled', 'tasks', 'requests', 'plugins', 'settings'];
 /** 页签中文名：顶栏面包屑用。overview 的用户可见名是「报表」、gateway 的是「模型管理」
  *  （内部标识保持不变：localStorage 记忆、showPage 与 CSS 的 [data-page] 选择器都依赖它）
  *
@@ -157,6 +157,7 @@ const PAGE_LABELS = {
   keys: wbI18n.t('网关 Key'),
   docs: wbI18n.t('文档'),
   logs: wbI18n.t('日志'),
+  scheduled: wbI18n.t('定时任务'),
   tasks: wbI18n.t('自动维护'),
   requests: wbI18n.t('请求日志'),
   plugins: wbI18n.t('插件'),
@@ -242,6 +243,7 @@ function adoptPluginPages(data) {
   // 交给侧边栏模型（它负责「新菜单补进哪一组」与落盘校验）
   window.wbSidebarLayout?.setDynamicMenus?.([...pluginPages.values()]);
   renderSidebar();
+  window.wbCheckin?.invalidate?.();
   // 当前正停在某个插件页、而它刚被卸载：退回默认页，别让用户对着一块空白
   if (currentPage.startsWith(PLUGIN_PAGE_PREFIX) && !pluginPages.has(currentPage)) {
     showPage('overview', { persist: false });
@@ -256,6 +258,7 @@ function adoptPluginPages(data) {
  */
 async function refreshPluginPages(payload) {
   if (payload) {
+    window.wbCheckin?.invalidate?.();
     adoptPluginPages(payload);
     return;
   }
@@ -553,6 +556,9 @@ function showPage(name, { persist = true, checkUpdate = false } = {}) {
     clearRequestsBadge();
     window.wbRequestsPanel?.load?.();
   }
+  if (page === 'scheduled') {
+    window.wbScheduledPage?.load?.();
+  }
   // 自动维护自持执行记录与编辑态，切进去时拉一次最新。
   if (page === 'tasks') {
     window.wbTasksPanel?.load?.();
@@ -564,7 +570,7 @@ function showPage(name, { persist = true, checkUpdate = false } = {}) {
   // 「插件」页装完插件（签到能力正是从那儿来的）。页面岛自己也会在首次挂载时
   // 拉一次，但那是「进程内第一次」—— 之后每次切进来都要刷新。
   if (page === 'checkin') {
-    window.wbCheckin?.load?.();
+    (window.wbCheckin?.enter || window.wbCheckin?.load)?.();
   }
   // 提供商插件页自持包列表与宿主状态，切进去时拉一次最新（用户可能刚在
   // 另一个窗口里手工换过包，或者宿主崩溃重启过）
@@ -899,6 +905,7 @@ async function syncRequestsBadge() {
       status: 'error',
       start: lastSeenReqTs,
       limit: 1,
+      view: 'list',
     });
     // 等待期间进了请求日志页：这次结果已过期，别拿旧数把刚清掉的角标又点亮
     if (currentPage === 'requests') return;
@@ -923,7 +930,7 @@ async function syncRunningRequests() {
   if (currentPage === 'requests') return;
   runningQueryBusy = true;
   try {
-    const result = await api.getStatsRequests({ status: 'running', limit: 1 });
+    const result = await api.getStatsRequests({ status: 'running', limit: 1, view: 'list' });
     runningRequests = Number(result?.matched) || 0;
   } catch {
     return; // 保持上一次的显示：查询偶尔失败不该反过来抹掉已有提示
@@ -1095,6 +1102,7 @@ function applyAccounts(next, redraw = true) {
     if (Object.prototype.hasOwnProperty.call(next, key)) state[key] = next[key];
   }
   window.wbAccountsView?.refreshCaches(new Set(accounts.map(account => account.id)));
+  window.wbCheckin?.invalidate?.();
   if (redraw) {
     renderAccountsView();
     renderTopbarStatus();
@@ -1120,10 +1128,16 @@ function refresh({ force = true } = {}) {
           throw new Error(wbI18n.t('账号列表响应异常'));
         }
         if (completed !== refreshRequested) continue;
+        const previousState = state;
         const previousAccounts = state?.accounts;
         applyAccounts(next.accounts, false);
         const accounts = state.accounts;
         state = { ...next, accounts };
+        if (previousState && (previousState.pluginStartup !== next.pluginStartup
+          && JSON.stringify(previousState.pluginStartup) !== JSON.stringify(next.pluginStartup)
+          || JSON.stringify(previousState.providerIcons) !== JSON.stringify(next.providerIcons))) {
+          window.wbCheckin?.invalidate?.();
+        }
         stateError = '';
         const validIds = new Set(accounts.accounts.map(account => account.id));
         window.wbAccountsView?.refreshCaches(validIds);
@@ -1191,7 +1205,9 @@ async function runAccountAction(action, id) {
       toast(wbI18n.t('账号已删除'));
     }
   } catch (error) {
-    toast(wbI18n.t('操作失败：{message}', { message: error.message }), 'err');
+    const message = typeof window.wbAccountsView?.refreshFailureMessage === 'function'
+      ? window.wbAccountsView.refreshFailureMessage(error.message) : wbI18n.t(error.message);
+    toast(wbI18n.t('操作失败：{message}', { message }), 'err');
   } finally {
     releaseBusy();
   }
