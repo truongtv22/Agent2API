@@ -111,6 +111,7 @@ impl Context {
                 self.desktop_launch.as_ref().ok_or_else(|| super::error("本机启动来源已失效"))?.validate(self)?;
                 Ok(result)
             }
+            "credentials.legacy.take" => super::legacy_credentials::take(self, &params),
             "credential.kiro.external.refresh" => super::external_refresh::invoke(self, &params).await,
             "crypto.deepseek.pow.solve" => super::deepseek_pow::solve(self, &params).await,
             "crypto.monkeycode.cap.solve" => super::monkeycode_cap::solve(self, &params).await,
