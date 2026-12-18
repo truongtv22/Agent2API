@@ -9,24 +9,38 @@ export type PluginRailKey =
   | 'installed'
   | 'updatable'
   | 'error'
-  | 'all'
-  | 'community'
-  | 'magpie-official'
-  | 'magpie-recommended'
-  | 'magpie-third-party'
+  | 'providers'
   | 'scheduled'
+  | 'collectors'
+
+export type CollectorScope = 'client' | 'server'
 
 export type PluginRailCounts = {
   installed: number
   updatable: number
   error: number
-  all: number
-  community: number
-  magpieOfficial: number
-  magpieRecommended: number
-  magpieThirdParty: number
+  providers: number
   scheduled: number
   scheduledUpdatable: number
+  collectors: number
+  collectorsUpdatable: number
+}
+
+export function normalizePluginRailKey(raw: string): PluginRailKey {
+  switch (raw) {
+    case 'installed':
+    case 'updatable':
+    case 'error':
+    case 'providers':
+    case 'scheduled':
+    case 'collectors':
+      return raw
+    case 'local-collectors':
+    case 'client-collectors':
+      return 'collectors'
+    default:
+      return 'providers'
+  }
 }
 
 export function pluginRailTitle(key: PluginRailKey): string {
@@ -34,51 +48,62 @@ export function pluginRailTitle(key: PluginRailKey): string {
     case 'installed': return t('已安装插件')
     case 'updatable': return t('可更新插件')
     case 'error': return t('启动异常')
-    case 'all': return t('全部插件')
-    case 'community': return t('Agent2API 社区')
-    case 'magpie-official': return t('Magpie 官方')
-    case 'magpie-recommended': return t('Magpie 推荐')
-    case 'magpie-third-party': return t('Magpie 第三方')
-    case 'scheduled': return t('定时任务插件')
+    case 'providers': return t('提供商插件')
+    case 'scheduled': return t('定时任务')
+    case 'collectors': return t('用量采集')
   }
 }
 
-export function pluginRailSubtitle(key: PluginRailKey): string {
+export function pluginRailSubtitle(
+  key: PluginRailKey,
+  remoteMode = false,
+  remoteServerName = '',
+  collectorScope: CollectorScope = 'client',
+): string {
+  const serverLabel = remoteServerName || t('远程服务器')
   switch (key) {
-    case 'community': return t('独立插件，来自项目插件仓库')
-    case 'magpie-official':
-    case 'magpie-recommended':
-    case 'magpie-third-party':
-      return t('Magpie 官方与社区插件，共用一个按需下载的运行时')
+    case 'installed':
+      return remoteMode
+        ? t('汇总远程（{name}）与当前电脑的全部已安装插件', { name: serverLabel })
+        : t('汇总全部三类已安装插件')
+    case 'updatable':
+      return remoteMode
+        ? t('汇总远程（{name}）与当前电脑的待更新插件', { name: serverLabel })
+        : t('汇总全部三类待更新插件')
+    case 'error':
+      return t('需要处理或更新的已安装插件')
+    case 'providers':
+      return remoteMode
+        ? t('安装在远程（{name}），接入各类 AI 模型服务与账号能力', { name: serverLabel })
+        : t('接入各类 AI 模型服务与账号能力')
     case 'scheduled':
-      return t('沙箱轻脚本插件，按声明自动渲染表单与操作按钮')
-    default:
-      return ''
+      return remoteMode
+        ? t('运行于远程（{name}），按计划自动执行签到、巡检等轻脚本', { name: serverLabel })
+        : t('按计划自动执行签到、巡检等轻脚本')
+    case 'collectors':
+      if (!remoteMode) return t('离线只读扫描未走网关的本机客户端用量')
+      return collectorScope === 'client'
+        ? t('安装在当前电脑，离线只读采集后同步到「{name}」', { name: serverLabel })
+        : t('安装在远程（{name}），离线只读扫描该服务器本地客户端用量', { name: serverLabel })
   }
 }
 
 export const PluginCategoryRail = React.memo(function PluginCategoryRail({
   value,
   counts,
-  scriptsAvailable,
   onChange,
 }: {
   value: PluginRailKey
   counts: PluginRailCounts
-  scriptsAvailable: boolean
   onChange: (next: PluginRailKey) => void
 }) {
   const compact = useMediaQuery('(max-width: 960px)')
-
   const currentCount = value === 'installed' ? counts.installed
     : value === 'updatable' ? counts.updatable
       : value === 'error' ? counts.error
-        : value === 'all' ? counts.all
-          : value === 'community' ? counts.community
-            : value === 'magpie-official' ? counts.magpieOfficial
-              : value === 'magpie-recommended' ? counts.magpieRecommended
-                : value === 'scheduled' ? counts.scheduled
-                  : counts.magpieThirdParty
+        : value === 'providers' ? counts.providers
+          : value === 'scheduled' ? counts.scheduled
+            : counts.collectors
 
   if (compact) {
     return (
@@ -89,24 +114,16 @@ export const PluginCategoryRail = React.memo(function PluginCategoryRail({
           </SelectTrigger>
           <SelectContent>
             <SelectGroup>
-              <SelectLabel>{t('我的插件')}</SelectLabel>
+              <SelectLabel>{t('管理')}</SelectLabel>
               <SelectItem value='installed'>{`${t('已安装')} (${counts.installed})`}</SelectItem>
               <SelectItem value='updatable'>{`${t('可更新')} (${counts.updatable})`}</SelectItem>
               {counts.error > 0 ? <SelectItem value='error'>{`${t('启动异常')} (${counts.error})`}</SelectItem> : null}
             </SelectGroup>
             <SelectGroup>
-              <SelectLabel>{t('插件商店')}</SelectLabel>
-              <SelectItem value='all'>{`${t('全部插件')} (${counts.all})`}</SelectItem>
-              <SelectItem value='community'>{`${t('Agent2API 社区')} (${counts.community})`}</SelectItem>
-              {scriptsAvailable ? <>
-                <SelectItem value='magpie-official'>{`${t('Magpie 官方')} (${counts.magpieOfficial})`}</SelectItem>
-                <SelectItem value='magpie-recommended'>{`${t('Magpie 推荐')} (${counts.magpieRecommended})`}</SelectItem>
-                <SelectItem value='magpie-third-party'>{`${t('Magpie 第三方')} (${counts.magpieThirdParty})`}</SelectItem>
-              </> : null}
-            </SelectGroup>
-            <SelectGroup>
-              <SelectLabel>{t('其他插件')}</SelectLabel>
+              <SelectLabel>{t('插件类型')}</SelectLabel>
+              <SelectItem value='providers'>{`${t('提供商')} (${counts.providers})`}</SelectItem>
               <SelectItem value='scheduled'>{`${t('定时任务')} (${counts.scheduled})`}</SelectItem>
+              <SelectItem value='collectors'>{`${t('用量采集')} (${counts.collectors})`}</SelectItem>
             </SelectGroup>
           </SelectContent>
         </Select>
@@ -117,7 +134,7 @@ export const PluginCategoryRail = React.memo(function PluginCategoryRail({
   return (
     <aside className='plugins-category-rail' aria-label={t('插件分类')}>
       <div>
-        <div className='plugins-category-heading'>{t('我的插件')}</div>
+        <div className='plugins-category-heading'>{t('管理')}</div>
         <NavList>
           <NavItem active={value === 'installed'} count={counts.installed} onClick={() => onChange('installed')}>
             {t('已安装')}
@@ -154,31 +171,11 @@ export const PluginCategoryRail = React.memo(function PluginCategoryRail({
       </div>
 
       <div className='border-t border-hairline pt-2.5'>
-        <div className='plugins-category-heading'>{t('插件商店')}</div>
+        <div className='plugins-category-heading'>{t('插件类型')}</div>
         <NavList>
-          <NavItem active={value === 'all'} count={counts.all} onClick={() => onChange('all')}>
-            {t('全部插件')}
+          <NavItem active={value === 'providers'} count={counts.providers} onClick={() => onChange('providers')}>
+            {t('提供商')}
           </NavItem>
-          <NavItem active={value === 'community'} count={counts.community} onClick={() => onChange('community')}>
-            {t('Agent2API 社区')}
-          </NavItem>
-          {scriptsAvailable ? <>
-            <NavItem active={value === 'magpie-official'} count={counts.magpieOfficial} onClick={() => onChange('magpie-official')}>
-              {t('Magpie 官方')}
-            </NavItem>
-            <NavItem active={value === 'magpie-recommended'} count={counts.magpieRecommended} onClick={() => onChange('magpie-recommended')}>
-              {t('Magpie 推荐')}
-            </NavItem>
-            <NavItem active={value === 'magpie-third-party'} count={counts.magpieThirdParty} onClick={() => onChange('magpie-third-party')}>
-              {t('Magpie 第三方')}
-            </NavItem>
-          </> : null}
-        </NavList>
-      </div>
-
-      <div className='border-t border-hairline pt-2.5'>
-        <div className='plugins-category-heading'>{t('其他插件')}</div>
-        <NavList>
           <NavItem
             active={value === 'scheduled'}
             count={counts.scheduled}
@@ -196,6 +193,24 @@ export const PluginCategoryRail = React.memo(function PluginCategoryRail({
             onClick={() => onChange('scheduled')}
           >
             {t('定时任务')}
+          </NavItem>
+          <NavItem
+            active={value === 'collectors'}
+            count={counts.collectors}
+            trailing={
+              counts.collectorsUpdatable > 0 ? (
+                <span
+                  className='inline-flex items-center'
+                  title={t('有 {count} 个插件可更新', { count: counts.collectorsUpdatable })}
+                  aria-label={t('有 {count} 个插件可更新', { count: counts.collectorsUpdatable })}
+                >
+                  <StatusDot variant='warning' />
+                </span>
+              ) : undefined
+            }
+            onClick={() => onChange('collectors')}
+          >
+            {t('用量采集')}
           </NavItem>
         </NavList>
       </div>

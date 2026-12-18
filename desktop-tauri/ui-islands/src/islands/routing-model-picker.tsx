@@ -1,7 +1,7 @@
 import * as React from 'react'
 import {
-  Badge, Button, Checkbox, Empty, InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput,
-  NavItem, NavList, Popover, PopoverContent, PopoverTrigger, cn,
+  Badge, Button, Checkbox, Empty,
+  NavItem, NavList, Popover, PopoverContent, PopoverTrigger, SearchInput, cn,
 } from '@ui'
 import { t } from '../i18n'
 import { providerOf } from './accounts-domain'
@@ -35,6 +35,8 @@ export function RoutingModelPicker({ choices, accounts, lastUsed, selected, onCh
   const [providerSearch, setProviderSearch] = React.useState('')
   const [modelSearch, setModelSearch] = React.useState('')
   const [onlySelected, setOnlySelected] = React.useState(false)
+  const [onlyWithAccounts, setOnlyWithAccounts] = React.useState(false)
+  const [onlyEnabled, setOnlyEnabled] = React.useState(false)
   const [usageSnapshot] = React.useState(() => lastUsed)
 
   const orderedChoices = React.useMemo(() => sortRoutingModels(choices, choice => choice.model, usageSnapshot), [choices, usageSnapshot])
@@ -45,7 +47,7 @@ export function RoutingModelPicker({ choices, accounts, lastUsed, selected, onCh
     if (onlySelected && selected.length === 0) setOnlySelected(false)
   }, [onlySelected, selected.length])
 
-  const allProviders = React.useMemo(() => {
+  const accountCounts = React.useMemo(() => {
     const accountIds = new Map<string, Set<string>>()
     for (const account of accounts) {
       const id = providerOf(account)
@@ -53,8 +55,20 @@ export function RoutingModelPicker({ choices, accounts, lastUsed, selected, onCh
       ids.add(account.id)
       accountIds.set(id, ids)
     }
+    const counts = new Map<string, number>()
+    for (const [id, ids] of accountIds) counts.set(id, ids.size)
+    return counts
+  }, [accounts])
+
+  const filteredBaseChoices = React.useMemo(() => orderedChoices.filter(choice => {
+    if (onlyWithAccounts && (accountCounts.get(choice.provider) ?? choice.accountCount ?? 0) <= 0) return false
+    if (onlyEnabled && choice.enabled === false) return false
+    return true
+  }), [orderedChoices, onlyWithAccounts, onlyEnabled, accountCounts])
+
+  const allProviders = React.useMemo(() => {
     const stats = new Map<string, { id: string; label: string; accounts: number; totalModels: number; selectedModels: number }>()
-    for (const choice of choices) {
+    for (const choice of filteredBaseChoices) {
       const key = routeModelKey(choice)
       const isPicked = picked.has(key)
       const existing = stats.get(choice.provider)
@@ -65,7 +79,7 @@ export function RoutingModelPicker({ choices, accounts, lastUsed, selected, onCh
         stats.set(choice.provider, {
           id: choice.provider,
           label: choice.providerLabel,
-          accounts: accountIds.get(choice.provider)?.size || 0,
+          accounts: accountCounts.get(choice.provider) ?? choice.accountCount ?? 0,
           totalModels: 1,
           selectedModels: isPicked ? 1 : 0,
         })
@@ -73,7 +87,7 @@ export function RoutingModelPicker({ choices, accounts, lastUsed, selected, onCh
     }
     return [...stats.values()].sort((left, right) => Number(right.accounts > 0) - Number(left.accounts > 0)
       || left.label.localeCompare(right.label) || left.id.localeCompare(right.id))
-  }, [choices, accounts, picked])
+  }, [filteredBaseChoices, accountCounts, picked])
 
   const providerQuery = providerSearch.trim().toLowerCase()
   const providers = React.useMemo(() => allProviders.filter(item => `${item.label} ${item.id}`.toLowerCase().includes(providerQuery)), [allProviders, providerQuery])
@@ -81,12 +95,12 @@ export function RoutingModelPicker({ choices, accounts, lastUsed, selected, onCh
   const visibleProviders = React.useMemo(() => new Set(providers.map(item => item.id)), [providers])
   const query = modelSearch.trim().toLowerCase()
 
-  const models = React.useMemo(() => orderedChoices.filter(choice => {
+  const models = React.useMemo(() => filteredBaseChoices.filter(choice => {
     if (current ? choice.provider !== current.id : !visibleProviders.has(choice.provider)) return false
     if (onlySelected && !picked.has(routeModelKey(choice))) return false
     if (query && !`${choice.model} ${choice.providerLabel}`.toLowerCase().includes(query)) return false
     return true
-  }), [orderedChoices, current, visibleProviders, onlySelected, picked, query])
+  }), [filteredBaseChoices, current, visibleProviders, onlySelected, picked, query])
 
   const totalAccounts = React.useMemo(() => providers.reduce((total, item) => total + item.accounts, 0), [providers])
   const visibleKeys = React.useMemo(() => models.map(routeModelKey), [models])
@@ -145,6 +159,8 @@ export function RoutingModelPicker({ choices, accounts, lastUsed, selected, onCh
   const resetFilters = () => {
     setModelSearch('')
     setOnlySelected(false)
+    setOnlyWithAccounts(false)
+    setOnlyEnabled(false)
     if (providerSearch) {
       setProviderSearch('')
       setProvider('')
@@ -163,23 +179,23 @@ export function RoutingModelPicker({ choices, accounts, lastUsed, selected, onCh
     <div className='routing-model-columns'>
       <aside className='routing-model-providers'>
         <div className='routing-picker-pane-head'>
-          <InputGroup>
-            <InputGroupInput value={providerSearch} disabled={disabled} placeholder={t('搜索提供商')} aria-label={t('搜索提供商')}
-              onChange={event => { setProviderSearch(event.currentTarget.value); setProvider('') }} />
-            <InputGroupAddon align='inline-start'><RouteIcon name='search' size={13} /></InputGroupAddon>
-            {providerSearch ? <InputGroupAddon align='inline-end'>
-              <InputGroupButton size='icon-xs' aria-label={t('清空搜索')} disabled={disabled} onClick={() => setProviderSearch('')}>
-                <RouteIcon name='x' size={12} />
-              </InputGroupButton>
-            </InputGroupAddon> : null}
-          </InputGroup>
+          <SearchInput
+            value={providerSearch}
+            disabled={disabled}
+            placeholder={t('搜索提供商')}
+            aria-label={t('搜索提供商')}
+            onValueChange={next => {
+              setProviderSearch(next)
+              setProvider('')
+            }}
+          />
         </div>
         <div className='routing-picker-scroll routing-model-provider-scroll'>
           <NavList className='routing-model-provider-list' aria-label={t('选择提供商')}>
             <NavItem className='routing-model-provider-all' active={!current} disabled={disabled}
               icon={<span className='routing-picker-all-icon' data-active={!current ? '' : undefined}><RouteIcon name='layers' size={12} /></span>}
               trailing={picked.size > 0 ? <span className='routing-picker-sel-pill' data-active={!current ? '' : undefined}>{picked.size}</span> : undefined}
-              count={picked.size === 0 ? choices.length : undefined} title={t('全部提供商')}
+              count={picked.size === 0 ? filteredBaseChoices.length : undefined} title={t('全部提供商')}
               onClick={() => { setProviderSearch(''); chooseProvider('') }}>{t('全部提供商')}</NavItem>
             {providers.map(item => {
               const active = item.id === current?.id
@@ -205,16 +221,13 @@ export function RoutingModelPicker({ choices, accounts, lastUsed, selected, onCh
             <span>{current ? t('{n} 个账号', { n: current.accounts }) : t('{providers} 家 · {accounts} 个账号', { providers: providers.length, accounts: totalAccounts })}</span>
           </div>
           <div className='routing-model-search-box'>
-            <InputGroup>
-              <InputGroupInput value={modelSearch} disabled={disabled} placeholder={t('搜索模型')} aria-label={t('搜索模型')}
-                onChange={event => setModelSearch(event.currentTarget.value)} />
-              <InputGroupAddon align='inline-start'><RouteIcon name='search' size={13} /></InputGroupAddon>
-              {modelSearch ? <InputGroupAddon align='inline-end'>
-                <InputGroupButton size='icon-xs' aria-label={t('清空搜索')} disabled={disabled} onClick={() => setModelSearch('')}>
-                  <RouteIcon name='x' size={12} />
-                </InputGroupButton>
-              </InputGroupAddon> : null}
-            </InputGroup>
+            <SearchInput
+              value={modelSearch}
+              disabled={disabled}
+              placeholder={t('搜索模型')}
+              aria-label={t('搜索模型')}
+              onValueChange={setModelSearch}
+            />
           </div>
         </div>
 
@@ -230,14 +243,28 @@ export function RoutingModelPicker({ choices, accounts, lastUsed, selected, onCh
                 : t('共 {n} 项', { n: visibleKeys.length })}
             </span>
           </label>
-          <Button type='button' size='xs' variant={onlySelected ? 'secondary' : 'ghost'}
-            disabled={disabled || (!onlySelected && selected.length === 0)}
-            className={cn('routing-picker-only-btn', onlySelected && 'is-active')}
-            onClick={toggleOnlySelected}>
-            <RouteIcon name='filter' size={12} />
-            <span>{t('仅看已选')}</span>
-            {selected.length > 0 ? <span className='tabular-nums'>({selected.length})</span> : null}
-          </Button>
+          <div className='routing-picker-filters'>
+            <Button type='button' size='xs' variant={onlyWithAccounts ? 'secondary' : 'ghost'}
+              disabled={disabled}
+              className={cn('routing-picker-only-btn', onlyWithAccounts && 'is-active')}
+              onClick={() => setOnlyWithAccounts(prev => !prev)}>
+              <span>{t('仅看有账号')}</span>
+            </Button>
+            <Button type='button' size='xs' variant={onlyEnabled ? 'secondary' : 'ghost'}
+              disabled={disabled}
+              className={cn('routing-picker-only-btn', onlyEnabled && 'is-active')}
+              onClick={() => setOnlyEnabled(prev => !prev)}>
+              <span>{t('仅看已启用')}</span>
+            </Button>
+            <Button type='button' size='xs' variant={onlySelected ? 'secondary' : 'ghost'}
+              disabled={disabled || (!onlySelected && selected.length === 0)}
+              className={cn('routing-picker-only-btn', onlySelected && 'is-active')}
+              onClick={toggleOnlySelected}>
+              <RouteIcon name='filter' size={12} />
+              <span>{t('仅看已选')}</span>
+              {selected.length > 0 ? <span className='tabular-nums'>({selected.length})</span> : null}
+            </Button>
+          </div>
         </div>
 
         <div className='routing-picker-scroll routing-model-choice-list'>
@@ -256,8 +283,8 @@ export function RoutingModelPicker({ choices, accounts, lastUsed, selected, onCh
             </label>
           })}
           {!models.length ? <div className='routing-picker-empty'>
-            <Empty className='p-0'>{onlySelected ? t('当前筛选条件下没有已选模型') : query ? t('没有匹配的模型') : t('没有可添加的模型')}</Empty>
-            {(query || onlySelected || providerSearch) ? <Button variant='outline' size='xs' disabled={disabled} onClick={resetFilters}>{t('重置筛选')}</Button> : null}
+            <Empty className='p-0'>{onlySelected ? t('当前筛选条件下没有已选模型') : (query || onlyWithAccounts || onlyEnabled) ? t('没有匹配的模型') : t('没有可添加的模型')}</Empty>
+            {(query || onlySelected || onlyWithAccounts || onlyEnabled || providerSearch) ? <Button variant='outline' size='xs' disabled={disabled} onClick={resetFilters}>{t('重置筛选')}</Button> : null}
           </div> : null}
         </div>
       </section>

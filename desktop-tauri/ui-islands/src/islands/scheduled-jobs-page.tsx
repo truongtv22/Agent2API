@@ -1,5 +1,6 @@
 import * as React from 'react'
 import { createRoot } from 'react-dom/client'
+import { IslandErrorBoundary } from '../island-error-boundary'
 import {
   Alert,
   Badge,
@@ -9,9 +10,7 @@ import {
   Empty,
   EmptyDescription,
   EmptyTitle,
-  InputGroup,
-  InputGroupAddon,
-  InputGroupInput,
+  SearchInput,
   SegmentedControl,
   Select,
   SelectContent,
@@ -30,9 +29,19 @@ import {
 import { mountOnPage } from '../island-lazy'
 import { t } from '../i18n'
 import { api, bridge, errorMessage, toast } from './plugins-shared'
+import {
+  clampMaxPackBytes,
+  PluginFileInstallProgress,
+  UnifiedPluginInstallDialog,
+  usePluginFileInstall,
+} from './plugins-file-install'
+import type { PluginMutation, PluginsPayload } from './plugins-types'
+import { openExternal } from './update-shared'
+import { useThirdPartyWasmController } from './plugins-third-party-controller'
 import { TaskPluginsSection } from '../../../ui-shared/task-plugins-section'
 import type { PluginStatusFilter } from '../../../ui-shared/plugins-filters'
 import {
+  describeTaskProxySelection,
   defaultValuesForPlugin,
   templateLoginCheckin,
   type SandboxOutcome,
@@ -48,12 +57,18 @@ import { TaskPluginEditorDialog } from '../../../ui-shared/task-plugin-editor'
 import {
   formatTaskDateTime,
   formatTaskDuration,
-  formatTaskProxyLabel,
   TaskJobConfigDialog,
   TaskJobDeleteDialog,
   TaskJobHistorySheet,
   type TaskJobDraft,
 } from '../../../ui-shared/task-job-dialogs'
+import {
+  ensureProxyPoolOptions,
+  poolError,
+  proxyPoolSnapshot,
+  refreshProxyPool,
+  subscribeProxyPool,
+} from './proxy-pool-cache'
 
 function createDraftFromPlugin(plugin: TaskPlugin): TaskJobDraft {
   return {
@@ -102,7 +117,7 @@ function ScheduledJobsPage(): React.ReactElement {
   const [error, setError] = React.useState('')
   const [search, setSearch] = React.useState('')
   const [pluginFilter, setPluginFilter] = React.useState('all')
-  const [importRequest, setImportRequest] = React.useState(0)
+  const [pluginsMeta, setPluginsMeta] = React.useState<(PluginsPayload & { maxPackBytes?: unknown }) | null>(null)
   const [busyJobId, setBusyJobId] = React.useState('')
 
   const [draft, setDraft] = React.useState<TaskJobDraft | null>(null)
@@ -123,7 +138,18 @@ function ScheduledJobsPage(): React.ReactElement {
   const mounted = React.useRef(true)
   const pendingPluginOpen = React.useRef<string | null>(null)
 
+  React.useSyncExternalStore(
+    subscribeProxyPool,
+    () => JSON.stringify([proxyPoolSnapshot(), poolError()]),
+  )
+  const sharedPool = proxyPoolSnapshot()
+  const sharedPoolError = poolError()
+  const effectiveProxies: TaskProxyOption[] = sharedPool !== null ? sharedPool : proxies
+  const proxyPoolReady = sharedPool !== null || loaded
+  const proxyPoolErr = sharedPool === null ? sharedPoolError : null
+
   const load = React.useCallback(async () => {
+    void refreshProxyPool()
     try {
       const [pluginsRes, jobsRes] = await Promise.all([
         api<TaskPluginsPayload>('GET', '/api/task-plugins'),
@@ -153,8 +179,61 @@ function ScheduledJobsPage(): React.ReactElement {
     }
   }, [])
 
+  const syncInstalledPack = React.useCallback(async (result: PluginMutation) => {
+    const app = bridge().wbApp
+    await Promise.all([app?.refresh?.(), app?.refreshPluginPages?.(result)])
+    void window.wbPluginsPage?.load?.()
+  }, [])
+
+  const refreshAfterInstall = React.useCallback(async () => {
+    await load()
+    void window.wbPluginsPage?.load?.()
+  }, [load])
+
+  const thirdParty = useThirdPartyWasmController({
+    mounted,
+    onTaskPluginInstalled: refreshAfterInstall,
+    onCollectorInstalled: async () => {
+      void window.wbPluginsPage?.load?.()
+      void window.wbAgentPanel?.refreshLocalDirect?.()
+    },
+  })
+
+  const fileInstall = usePluginFileInstall({
+    request: api,
+    t,
+    maxPackBytes: clampMaxPackBytes(pluginsMeta?.maxPackBytes),
+    previewAvailable: pluginsMeta ? pluginsMeta.supportsPackPreview === true : true,
+    disabled: false,
+    accept: syncInstalledPack,
+    onTaskPluginInstalled: load,
+    onCollectorInstalled: async () => {
+      void window.wbPluginsPage?.load?.()
+      void window.wbAgentPanel?.refreshLocalDirect?.()
+    },
+    refresh: refreshAfterInstall,
+    remember: () => { /* background progress handled by plugins page */ },
+  })
+
+  const pluginsMetaRev = React.useRef('')
+
+  const openUnifiedInstall = React.useCallback(() => {
+    fileInstall.show()
+    const path = pluginsMetaRev.current
+      ? `/api/plugins?scope=meta&rev=${encodeURIComponent(pluginsMetaRev.current)}`
+      : '/api/plugins?scope=meta'
+    void api<PluginsPayload & { unchanged?: boolean; revision?: string; maxPackBytes?: unknown }>('GET', path)
+      .then(res => {
+        if (typeof res?.revision === 'string' && res.revision) pluginsMetaRev.current = res.revision
+        if (!mounted.current || res?.unchanged) return
+        setPluginsMeta(res)
+      })
+      .catch(() => undefined)
+  }, [fileInstall.show])
+
   React.useEffect(() => {
     mounted.current = true
+    ensureProxyPoolOptions()
     void load()
     return () => { mounted.current = false }
   }, [load])
@@ -380,11 +459,13 @@ function ScheduledJobsPage(): React.ReactElement {
         <div className='flex flex-wrap items-center gap-2'>
           {activeTab === 'jobs' ? (
             <>
-              <InputGroup className='w-52 rounded-sm border-hairline bg-surface'>
-                <InputGroupInput type='search' value={search} placeholder={t('搜索任务名称或插件')} aria-label={t('搜索任务名称或插件')}
-                  onChange={e => setSearch(e.currentTarget.value)} />
-                <InputGroupAddon><svg viewBox='0 0 16 16' className='size-3.5' fill='none' stroke='currentColor' strokeWidth='1.7' strokeLinecap='round' aria-hidden='true'><circle cx='6.8' cy='6.8' r='4.6' /><path d='M10.3 10.3 14 14' /></svg></InputGroupAddon>
-              </InputGroup>
+              <SearchInput
+                className='w-52'
+                value={search}
+                placeholder={t('搜索任务名称或插件')}
+                aria-label={t('搜索任务名称或插件')}
+                onValueChange={setSearch}
+              />
               {plugins.length > 0 ? (
                 <Select value={pluginFilter} onValueChange={val => setPluginFilter(val ?? 'all')}>
                   <SelectTrigger className='h-[28px] w-40 px-2.5 text-xs'><SelectValue>{selectedFilterLabel}</SelectValue></SelectTrigger>
@@ -398,12 +479,14 @@ function ScheduledJobsPage(): React.ReactElement {
             </>
           ) : (
             <>
-              <InputGroup className='w-52 rounded-sm border-hairline bg-surface'>
-                <InputGroupInput type='search' value={pluginQuery} placeholder={t('搜索任务插件')} aria-label={t('搜索任务插件')}
-                  onChange={e => setPluginQuery(e.currentTarget.value)} />
-                <InputGroupAddon><svg viewBox='0 0 16 16' className='size-3.5' fill='none' stroke='currentColor' strokeWidth='1.7' strokeLinecap='round' aria-hidden='true'><circle cx='6.8' cy='6.8' r='4.6' /><path d='M10.3 10.3 14 14' /></svg></InputGroupAddon>
-              </InputGroup>
-              <Button variant='outline' size='sm' onClick={() => setImportRequest(v => v + 1)}>{t('导入脚本/包')}</Button>
+              <SearchInput
+                className='w-52'
+                value={pluginQuery}
+                placeholder={t('搜索任务插件')}
+                aria-label={t('搜索任务插件')}
+                onValueChange={setPluginQuery}
+              />
+              <Button variant='outline' size='sm' onClick={openUnifiedInstall}>{t('安装插件')}</Button>
               <Button size='sm' onClick={openNewEditor}>{t('编写脚本任务')}</Button>
             </>
           )}
@@ -427,6 +510,7 @@ function ScheduledJobsPage(): React.ReactElement {
       ) : null}
 
       {error ? <Alert variant='destructive'>{error}</Alert> : null}
+      {fileInstall.backgroundVisible ? <PluginFileInstallProgress model={fileInstall} t={t} /> : null}
 
       {activeTab === 'jobs' ? (
         !loaded ? (
@@ -452,21 +536,29 @@ function ScheduledJobsPage(): React.ReactElement {
                   : <Button size='sm' onClick={() => setActiveTab('plugins')}>{t('查看任务插件')}</Button>}
                 <Button variant='outline' size='sm' onClick={openNewEditor}>{t('编写脚本任务')}</Button>
                 {enabledPlugins.length === 0 ? (
-                  <Button variant='outline' size='sm' onClick={() => setImportRequest(v => v + 1)}>{t('导入脚本/包')}</Button>
+                  <Button variant='outline' size='sm' onClick={openUnifiedInstall}>{t('安装插件')}</Button>
                 ) : null}
               </> : <Button variant='outline' size='sm' onClick={() => { setSearch(''); setPluginFilter('all') }}>{t('清除筛选')}</Button>}
             </div>
           </Empty></Card>
         ) : (
           <Card className='overflow-hidden'><div className='overflow-x-auto'>
-            <Table>
+            <Table id='scheduled-jobs-table' container={false} className='table-fixed'>
+              <colgroup>
+                <col data-col='job' className='w-[26%]' />
+                <col data-col='schedule' className='w-[15%]' />
+                <col data-col='proxy' className='w-[17%]' />
+                <col data-col='lastRun' className='w-[16%]' />
+                <col data-col='enabled' className='w-[7%]' />
+                <col data-col='actions' className='w-[19%]' />
+              </colgroup>
               <TableHeader><TableRow>
-                <TableHead>{t('任务与状态')}</TableHead>
-                <TableHead>{t('执行计划')}</TableHead>
-                <TableHead>{t('网络代理')}</TableHead>
-                <TableHead>{t('最近执行')}</TableHead>
-                <TableHead className='w-16 text-center'>{t('启用')}</TableHead>
-                <TableHead className='text-right'>{t('操作')}</TableHead>
+                <TableHead data-col='job'>{t('任务与状态')}</TableHead>
+                <TableHead data-col='schedule'>{t('执行计划')}</TableHead>
+                <TableHead data-col='proxy'>{t('网络代理')}</TableHead>
+                <TableHead data-col='lastRun'>{t('最近执行')}</TableHead>
+                <TableHead data-col='enabled'>{t('启用')}</TableHead>
+                <TableHead data-col='actions'>{t('操作')}</TableHead>
               </TableRow></TableHeader>
               <TableBody>
                 {filteredJobs.map(job => {
@@ -475,6 +567,12 @@ function ScheduledJobsPage(): React.ReactElement {
                   const running = job.lastStatus === 'running'
                   const busy = busyJobId === job.id
                   const summaryEntries = Object.entries(job.statusSummary || {})
+                  const proxySelection = describeTaskProxySelection(job.proxyId, effectiveProxies, t, {
+                    systemLabel: t('系统代理'),
+                    directLabel: t('直连'),
+                    poolReady: proxyPoolReady,
+                    poolError: proxyPoolErr,
+                  })
                   return (
                     <TableRow key={job.id}>
                       <TableCell className='max-w-[280px]'>
@@ -493,30 +591,42 @@ function ScheduledJobsPage(): React.ReactElement {
                           </div> : null}
                         </div>
                       </TableCell>
-                      <TableCell>
-                        <div className='flex flex-col gap-0.5 text-xs'>
+                      <TableCell className='text-center'>
+                        <div className='flex flex-col items-center gap-0.5 text-xs'>
                           <code className='font-mono text-[12px] text-foreground'>{job.cronExpression}</code>
                           <span className='text-[11px] text-muted-foreground'>
                             {job.enabled && job.nextRunAt ? t('下次：{time}', { time: formatTaskDateTime(job.nextRunAt) }) : t('未调度')}
                           </span>
                         </div>
                       </TableCell>
-                      <TableCell className='w-44'>
-                        <Select value={job.proxyId || '__direct__'} disabled={busy}
-                          onValueChange={val => void runJobMutation(job.id, async () => {
-                            await api('PATCH', `/api/task-jobs/${encodeURIComponent(job.id)}`, { proxyId: !val || val === '__direct__' ? '' : val })
-                            await load()
-                          })}>
-                          <SelectTrigger className='h-8 text-xs'><SelectValue>{formatTaskProxyLabel(job.proxyId, proxies, t)}</SelectValue></SelectTrigger>
+                      <TableCell className='text-center'>
+                        <Select value={proxySelection.value} disabled={busy}
+                          onValueChange={val => {
+                            if (val === '__hint_pool__') return
+                            const nextProxyId = !val || val === '__system__' ? '' : val
+                            if (nextProxyId === (job.proxyId || '')) return
+                            void runJobMutation(job.id, async () => {
+                              await api('PATCH', `/api/task-jobs/${encodeURIComponent(job.id)}`, { proxyId: nextProxyId })
+                              await load()
+                            })
+                          }}>
+                          <SelectTrigger
+                            className={proxySelection.broken ? 'h-8 w-full border-destructive-bd text-xs' : 'h-8 w-full text-xs'}
+                            title={proxySelection.title}
+                            aria-label={t('网络代理')}
+                          >
+                            <SelectValue>{proxySelection.label}</SelectValue>
+                          </SelectTrigger>
                           <SelectContent>
-                            <SelectItem value='__direct__'>{t('直连（不使用代理）')}</SelectItem>
-                            {proxies.map(item => <SelectItem key={item.id} value={item.id}>{item.name} ({item.protocol})</SelectItem>)}
+                            {proxySelection.items.map(item => (
+                              <SelectItem key={item.value} value={item.value} disabled={item.disabled}>{item.label}</SelectItem>
+                            ))}
                           </SelectContent>
                         </Select>
                       </TableCell>
-                      <TableCell>
-                        <div className='flex flex-col gap-0.5 text-xs'>
-                          <div className='flex items-center gap-1.5'>
+                      <TableCell className='text-center'>
+                        <div className='flex flex-col items-center gap-0.5 text-xs'>
+                          <div className='flex items-center justify-center gap-1.5'>
                             {running ? <Badge variant='brand' className='gap-1 text-[10.5px]'><Spinner className='size-3' />{t('运行中')}</Badge>
                               : job.lastStatus === 'success' ? <Badge variant='success' className='text-[10.5px]'>{t('成功')}</Badge>
                                 : job.lastStatus === 'failed' ? <Badge variant='destructive' className='text-[10.5px]' title={job.lastError || ''}>{t('失败')}</Badge>
@@ -534,8 +644,8 @@ function ScheduledJobsPage(): React.ReactElement {
                             await load()
                           })} />
                       </TableCell>
-                      <TableCell className='text-right'>
-                        <div className='flex flex-wrap items-center justify-end gap-1.5'>
+                      <TableCell className='text-center'>
+                        <div className='flex flex-wrap items-center justify-center gap-1.5'>
                           <Button size='xs' variant={running ? 'destructive' : 'outline'} disabled={busy || (!running && !pluginAvailable)}
                             onClick={() => void runJobMutation(job.id, async () => {
                               if (running) {
@@ -575,7 +685,9 @@ function ScheduledJobsPage(): React.ReactElement {
         draft={draft}
         draftPlugin={draftPlugin}
         enabledPlugins={enabledPlugins}
-        proxies={proxies}
+        proxies={effectiveProxies}
+        proxyPoolReady={proxyPoolReady}
+        proxyPoolError={proxyPoolErr}
         cronPreview={cronPreview}
         saving={saving}
         actionBusyId={actionBusyId}
@@ -656,12 +768,34 @@ function ScheduledJobsPage(): React.ReactElement {
         jobCounts={jobCounts}
         embedded
         hideContent={activeTab !== 'plugins'}
-        importRequest={importRequest}
+        onInstallPlugin={openUnifiedInstall}
+        onPrepareThirdParty={thirdParty.prepare}
         t={t}
         notify={(msg, kind) => toast(msg, kind === 'err' ? 'err' : 'ok')}
         onOpenScheduledPage={pluginId => {
           if (pluginId) openCreateForPlugin(pluginId)
         }}
+      />
+      {thirdParty.dialogs}
+      <UnifiedPluginInstallDialog
+        fileModel={fileInstall}
+        maxPackBytes={clampMaxPackBytes(pluginsMeta?.maxPackBytes)}
+        request={api}
+        scripts={pluginsMeta?.scripts}
+        disabled={fileInstall.running}
+        onTaskPluginInstalled={load}
+        onCollectorInstalled={async () => {
+          void window.wbPluginsPage?.load?.()
+          void window.wbAgentPanel?.refreshLocalDirect?.()
+        }}
+        onRefresh={refreshAfterInstall}
+        onOpenLocalDirect={() => {
+          fileInstall.close()
+          bridge().wbApp?.showPage?.('agent')
+          window.wbAgentPanel?.openLocalDirect?.()
+        }}
+        onOpenExternal={openExternal}
+        t={t}
       />
     </div>
   )
@@ -679,7 +813,11 @@ function mount(): void {
   if (!section) return
   mountedFlag = true
   section.replaceChildren()
-  createRoot(section).render(<ScheduledJobsPage />)
+  createRoot(section).render(
+    <IslandErrorBoundary mode='page' scope='ScheduledJobsPage'>
+      <ScheduledJobsPage />
+    </IslandErrorBoundary>,
+  )
 }
 
 mountOnPage('scheduled', PAGE_SELECTOR, mount)

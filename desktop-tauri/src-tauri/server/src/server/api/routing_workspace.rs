@@ -6,6 +6,7 @@ use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::response::Response;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::server::{config, errors, ServerState};
 use crate::server::core::{providers, routing, routing_scope};
@@ -23,11 +24,50 @@ use crate::server::core::routing_scope::available_providers;
 
 pub async fn get_workspace(State(state): State<ServerState>, Query(params): Query<Params>) -> Response {
     let model = model_of(&params);
+    let requested_rev = params.get("rev").map(|value| value.trim()).filter(|value| !value.is_empty()).map(str::to_string);
     let state_copy = state.clone();
-    match tokio::task::spawn_blocking(move || workspace_json(&state_copy, model)).await {
+    match tokio::task::spawn_blocking(move || workspace_response(&state_copy, model, requested_rev.as_deref())).await {
         Ok(value) => ok_json(value),
         Err(error) => errors::management_error(500, format!("读取路由工作台失败: {error}")),
     }
+}
+
+fn workspace_response(state: &ServerState, model: Option<String>, requested_rev: Option<&str>) -> Value {
+    let mut value = workspace_json(state, model);
+    let updated_at = value
+        .as_object_mut()
+        .and_then(|map| map.remove("updatedAt"))
+        .unwrap_or_else(|| json!(crate::server::logging::now_ms()));
+    // `sorting.updatedAt` 每次构造快照都会写入当前时间戳，仅在计算哈希时临时摘除。
+    let sorting_updated_at = value
+        .as_object_mut()
+        .and_then(|map| map.get_mut("sorting"))
+        .and_then(Value::as_object_mut)
+        .and_then(|sorting| sorting.remove("updatedAt"));
+    let bytes = serde_json::to_vec(&value).unwrap_or_default();
+    let digest = Sha256::digest(&bytes);
+    let snapshot_rev = format!("{digest:x}");
+    if requested_rev.is_some_and(|rev| rev == snapshot_rev) {
+        return json!({
+            "unchanged": true,
+            "snapshotRev": snapshot_rev,
+            "updatedAt": updated_at,
+        });
+    }
+    if let Some(ts) = sorting_updated_at {
+        if let Some(sorting) = value
+            .as_object_mut()
+            .and_then(|map| map.get_mut("sorting"))
+            .and_then(Value::as_object_mut)
+        {
+            sorting.insert("updatedAt".to_string(), ts);
+        }
+    }
+    if let Some(map) = value.as_object_mut() {
+        map.insert("snapshotRev".to_string(), Value::String(snapshot_rev));
+        map.insert("updatedAt".to_string(), updated_at);
+    }
+    value
 }
 
 fn workspace_json(state: &ServerState, model: Option<String>) -> Value {
@@ -64,7 +104,7 @@ fn workspace_json(state: &ServerState, model: Option<String>) -> Value {
         "available": eligible.contains(id),
     })).collect();
     let mut models = providers::catalog::advertised_model_ids(&state.store());
-    models.retain(|model| profiles.group_for_model(model).is_none());
+    models.retain(|model| profiles.group_for_id(model).is_none());
     for model in profiles.models.keys() {
         if !models.iter().any(|known| known.eq_ignore_ascii_case(model)) { models.push(model.clone()); }
     }
@@ -72,7 +112,11 @@ fn workspace_json(state: &ServerState, model: Option<String>) -> Value {
     models.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
     let now = crate::server::logging::now_ms();
     let settings = profiles.settings_for(model_name, base_settings);
-    let revision = config::routing_workspace::revision(&effective, settings, profiles.model_profile(model_name).is_some());
+    let revision = config::routing_workspace::revision(
+        profiles.effective(model_name),
+        settings,
+        profiles.model_profile(model_name).is_some(),
+    );
     let keys = routing::CooldownKeys::new(model_name);
     let account_states: HashMap<String, Value> = accounts.iter().filter_map(|account| {
         let id = routing::account_id(account)?;
@@ -141,7 +185,7 @@ fn put_profile_blocking(state: ServerState, payload: Value) -> Response {
         Ok(model) => model,
         Err(error) => return errors::management_error(400, error),
     };
-    if config::routing_profiles().group_for_model(&model).is_some() {
+    if config::routing_profiles().group_for_id(&model).is_some() {
         return errors::management_error(400, "此入口是自定义路由组，请在路由组中修改，不能覆盖为模型独立配置");
     }
     let Some(raw) = object.get("profile") else { return errors::management_error(400, "缺少 profile（恢复继承请传 null）") };
@@ -207,6 +251,7 @@ fn put_profile_blocking(state: ServerState, payload: Value) -> Response {
         }
         if let Some(profile) = &mut profile {
             profile.account_order.clear();
+            profile.account_order_mode.clear();
         }
     }
     if let Err(error) = config::save_routing_profile(&model, profile) {
@@ -218,20 +263,30 @@ fn put_profile_blocking(state: ServerState, payload: Value) -> Response {
 
 pub async fn get_sticky(State(state): State<ServerState>, Query(params): Query<Params>) -> Response {
     let model = model_of(&params);
-    let now = crate::server::logging::now_ms();
-    let accounts = routing::accounts_of(&state.store().list_accounts());
-    let mut entries = state.upstream().route_sticky_sessions(model.as_deref(), now);
-    for entry in &mut entries {
-        let id = entry.get("accountId").and_then(Value::as_str).unwrap_or("").to_string();
-        let account = accounts.iter().find(|account| routing::account_id(account) == Some(&id));
-        if let Some(object) = entry.as_object_mut() {
-            object.insert("accountName".to_string(), Value::String(account.map(|account| routing::account_name(account, &id)).unwrap_or(id)));
-            let provider = account.map(routing::provider_of).unwrap_or("");
-            object.insert("provider".to_string(), Value::String(provider.to_string()));
-            object.insert("providerLabel".to_string(), Value::String(providers::label_of(provider)));
+    match tokio::task::spawn_blocking(move || {
+        let now = crate::server::logging::now_ms();
+        let snapshot = state.store().routing_snapshot();
+        let accounts_by_id: HashMap<&str, &Value> = snapshot
+            .public_accounts
+            .iter()
+            .filter_map(|account| routing::account_id(account).map(|id| (id, account.as_ref())))
+            .collect();
+        let mut entries = state.upstream().route_sticky_sessions(model.as_deref(), now);
+        for entry in &mut entries {
+            let id = entry.get("accountId").and_then(Value::as_str).unwrap_or("").to_string();
+            let account = accounts_by_id.get(id.as_str()).copied();
+            if let Some(object) = entry.as_object_mut() {
+                object.insert("accountName".to_string(), Value::String(account.map(|account| routing::account_name(account, &id)).unwrap_or(id)));
+                let provider = account.map(routing::provider_of).unwrap_or("");
+                object.insert("provider".to_string(), Value::String(provider.to_string()));
+                object.insert("providerLabel".to_string(), Value::String(providers::label_of(provider)));
+            }
         }
+        json!({ "entries": entries, "now": now, "sticky": config::routing_settings_for_model(model.as_deref().unwrap_or("")).sticky.as_str() })
+    }).await {
+        Ok(value) => ok_json(value),
+        Err(error) => errors::management_error(500, format!("读取会话粘滞失败: {error}")),
     }
-    ok_json(json!({ "entries": entries, "now": now, "sticky": config::routing_settings_for_model(model.as_deref().unwrap_or("")).sticky.as_str() }))
 }
 
 pub async fn clear_sticky(State(state): State<ServerState>, body: Bytes) -> Response {
@@ -261,9 +316,13 @@ pub async fn get_replays(State(state): State<ServerState>, Query(params): Query<
     let model = model_of(&params);
     let offset = params.get("offset").and_then(|value| value.parse::<usize>().ok()).unwrap_or(0);
     let limit = params.get("limit").and_then(|value| value.parse::<usize>().ok()).unwrap_or(30);
+    let include_count = params
+        .get("includeCount")
+        .map(|value| !matches!(value.trim(), "0" | "false"))
+        .unwrap_or(true);
     let stats = state.request_stats();
     let status = params.get("status").cloned().unwrap_or_default();
-    match tokio::task::spawn_blocking(move || stats.routing_replays(model.as_deref(), offset, limit, &status)).await {
+    match tokio::task::spawn_blocking(move || stats.routing_replays(model.as_deref(), offset, limit, &status, include_count)).await {
         Ok(value) => ok_json(value),
         Err(error) => errors::management_error(500, format!("读取路由回放失败: {error}")),
     }

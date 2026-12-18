@@ -26,7 +26,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::source::{ApiKeyAccum, ClientAccum, RequestSource, SOURCE_STATS_VERSION};
+use super::source::{ApiKeyAccum, ClientAccum, ClientIpAccum, RequestSource, SOURCE_STATS_VERSION};
 
 /// `request_raw` 的留存条数上限；正文完整保存，仅淘汰最旧的记录。
 pub const MAX_RAW_ROWS: usize = 1000;
@@ -36,6 +36,21 @@ pub const MAX_RAW_ROWS: usize = 1000;
 /// 与 `api::stats_api` 的 `limit` 解析使用。
 pub const DEFAULT_LIMIT: usize = 50;
 pub const MAX_LIMIT: usize = 500;
+
+/// 模型名的长度上限（字符数）。
+///
+/// 两处用同一个数，缺一不可：
+///   - **入口**：请求体的 `model` 超过它直接 400（`api::pipeline::resolve_model`），
+///     不进路由组 / 目录 / 相近模型提示（后者是 O(n·m) 的编辑距离），也不往转发层送；
+///   - **入库**：没走那道门的写入方（本机直连采集、插件上报的用量……）由
+///     `NewRequestEntry::normalize` 截到它。
+///
+/// 为什么必须有：网关面关了 `DefaultBodyLimit`，而 `model` 原样进 `requests` 的
+/// 两个名列与当天聚合行 —— 没有上限时，一条被拒的请求也能把任意长的串写进统计库，
+/// 此后每次记账都要把带着它的聚合行整行读出再写回。256 与
+/// `config::routing_profiles::normalize_model` 的模型名上限同值；真实模型 id 一般
+/// 几十个字符（自定义提供商的模型 id 上限是 128，见 `core::custom_providers`）。
+pub const MAX_MODEL_CHARS: usize = 256;
 
 /// 一条请求日志。
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -269,6 +284,28 @@ pub struct RequestEntry {
     pub client_protocol: String,
     #[serde(rename = "upstreamProtocol", default)]
     pub upstream_protocol: String,
+    /// 是否为流式响应（`None` = v39 前的历史记录或本机直连未采样）。
+    #[serde(rename = "isStream", default)]
+    pub is_stream: Option<bool>,
+    /// 上游单报的思考 token 数（未单报或失败为 0）。
+    #[serde(rename = "reasoningTokens", default)]
+    pub reasoning_tokens: i64,
+    /// 精准测速的有效分子（输出或正文 token 数；`None` = 不具备可靠测速条件）。
+    #[serde(rename = "decodeTokens", default)]
+    pub decode_tokens: Option<i64>,
+    /// 精准测速的有效分母（首内容到尾内容毫秒数；`None` = 不具备可靠测速条件）。
+    #[serde(rename = "decodeMs", default)]
+    pub decode_ms: Option<i64>,
+    /// 测速状态与具体不可测速原因（`exact` / `estimated` / `non_stream` / `too_short` /
+    /// `upstream_burst` / `hidden_reasoning` / `no_data`，空串 = v44 前历史记录）。
+    #[serde(rename = "decodeStatus", default)]
+    pub decode_status: String,
+    /// 下游请求头里的 x-request-id / cf-ray（含来源头名）。
+    #[serde(rename = "downstreamRequestId", default)]
+    pub downstream_request_id: String,
+    /// 上游响应头里的 x-request-id / cf-ray；展示时优先于下游。
+    #[serde(rename = "upstreamRequestId", default)]
+    pub upstream_request_id: String,
 }
 
 pub(crate) const ORIGIN_GATEWAY: &str = "gateway";
@@ -370,6 +407,21 @@ pub struct AttemptDetail {
     pub body_bytes: Option<i64>,
     #[serde(rename = "errorPolicy", default, skip_serializing_if = "Option::is_none")]
     pub error_policy: Option<Value>,
+    /// 并发请求批次标签（例如 "首发 #1" / "补位 #1" / "超时补发"）
+    #[serde(rename = "parallelBatch", default, skip_serializing_if = "Option::is_none")]
+    pub parallel_batch: Option<String>,
+    /// 并发请求单路结果（"winner" / "cancelled" / "failed"）
+    #[serde(rename = "parallelOutcome", default, skip_serializing_if = "Option::is_none")]
+    pub parallel_outcome: Option<String>,
+    /// 这一轮实际使用的出口代理模式（"direct" / "global" / "account"）
+    #[serde(rename = "proxyMode", default, skip_serializing_if = "Option::is_none")]
+    pub proxy_mode: Option<String>,
+    /// 这一轮实际使用的出口代理名称
+    #[serde(rename = "proxyLabel", default, skip_serializing_if = "Option::is_none")]
+    pub proxy_label: Option<String>,
+    /// 这一轮实际使用的出口代理地址（脱敏，不含账号密码）
+    #[serde(rename = "proxyAddr", default, skip_serializing_if = "Option::is_none")]
+    pub proxy_addr: Option<String>,
 }
 
 /// 一次尝试内部的退避重试（存储契约，与采集侧同形各自定义）。
@@ -433,6 +485,10 @@ impl RequestEntry {
         copy.cache_read_tokens = 0;
         copy.cache_creation_tokens = 0;
         copy.cache_creation_1h_tokens = 0;
+        copy.reasoning_tokens = 0;
+        copy.decode_tokens = None;
+        copy.decode_ms = None;
+        copy.decode_status.clear();
         copy.credit = None;
         copy.cost_usd = None;
         copy
@@ -510,6 +566,36 @@ pub struct NewRequestEntry {
     pub client_protocol: String,
     /// 实际发给上游的协议（空串 = 未发到上游 / 未记录）。
     pub upstream_protocol: String,
+    /// 是否为流式响应（`None` = 本机直连等无网关流采样路径）。
+    pub is_stream: Option<bool>,
+    /// 上游单报的思考 token 数。
+    pub reasoning_tokens: i64,
+    /// 精准测速有效输出 token 数。
+    pub decode_tokens: Option<i64>,
+    /// 精准测速有效生成时长（毫秒）。
+    pub decode_ms: Option<i64>,
+    /// 测速判定状态或不可测原因。
+    pub decode_status: String,
+    /// 下游请求头里的 x-request-id / cf-ray（含来源头名）。
+    pub downstream_request_id: String,
+    /// 上游响应头里的 x-request-id / cf-ray（含来源头名）。
+    pub upstream_request_id: String,
+}
+
+/// 把模型名截到 `MAX_MODEL_CHARS` 个字符以内（没超限零拷贝借用）。
+///
+/// 按字符而不是字节截：切在多字节字符中间会 panic，而 release 是 `panic=abort`；
+/// 用 `.chars().nth(MAX_MODEL_CHARS)` 判定长度可在超长串上立即短路，不必扫描全串。
+pub(super) fn clamp_model_cow(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.chars().nth(MAX_MODEL_CHARS).is_none() {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        std::borrow::Cow::Owned(text.chars().take(MAX_MODEL_CHARS).collect())
+    }
+}
+
+fn clamp_model_name(text: &str) -> String {
+    clamp_model_cow(text).into_owned()
 }
 
 impl NewRequestEntry {
@@ -556,6 +642,13 @@ impl NewRequestEntry {
             origin: ORIGIN_GATEWAY.to_string(),
             client_protocol: String::new(),
             upstream_protocol: String::new(),
+            is_stream: None,
+            reasoning_tokens: 0,
+            decode_tokens: None,
+            decode_ms: None,
+            decode_status: String::new(),
+            downstream_request_id: String::new(),
+            upstream_request_id: String::new(),
         }
     }
 
@@ -571,6 +664,8 @@ impl NewRequestEntry {
         // 错误帧只能靠 `error` 表达。空串摘要按没有错误算（下面 filter 同口径）。
         let failed = !(200..300).contains(&self.status)
             || self.error.as_deref().is_some_and(|text| !text.is_empty());
+        // 路由快照保留口径：非 2xx 失败留全量供排障；2xx（含已吐响应头后的断流）落精简摘要，减少写放大。
+        let route_failed = !(200..300).contains(&self.status);
         // 辅助识图即使被截断或拒答也可能已计费，只保留其实际报告的读数。
         let measured_vision = self.route.pointer("/visionCompatibility/mode").and_then(Value::as_str) == Some("assist_call");
         let discard_usage = failed && !measured_vision;
@@ -603,7 +698,15 @@ impl NewRequestEntry {
             None
         } else {
             let um = self.upstream_model.trim();
-            crate::server::core::model_pricing::calc_request_cost_usd(
+            let tier_obj = self.route.get("serviceTier").and_then(Value::as_object);
+            let requested_tier = tier_obj.and_then(|o| o.get("requested")).and_then(Value::as_str);
+            let outbound_tier = tier_obj.and_then(|o| o.get("outbound")).and_then(Value::as_str);
+            let response_tier = tier_obj.and_then(|o| o.get("response")).and_then(Value::as_str);
+            let effective_tier = crate::server::core::service_tier::effective_billing_tier(
+                outbound_tier.or(requested_tier),
+                response_tier,
+            );
+            crate::server::core::model_pricing::calc::calc_request_cost_detail_with_tier(
                 &crate::server::core::model_pricing::settings(),
                 &provider,
                 &self.model,
@@ -614,14 +717,18 @@ impl NewRequestEntry {
                 cache_read_norm,
                 cw,
                 cw1h,
+                (effective_tier != "default").then_some(effective_tier),
             )
             .flatten()
+            .map(|detail| detail.cost_usd)
         };
         RequestEntry {
             ts,
             // 关联 id 透传（trim 的理由同 provider）：空串 = 没生成 / 旧行
             id: self.id.trim().to_string(),
-            model: self.model,
+            // 三个模型名列夹到 MAX_MODEL_CHARS：入口那道 400 管不到的写入方
+            // 也走这里，统计库里不留超长的名字
+            model: clamp_model_name(&self.model),
             account_id: self.account_id,
             account_name: self.account_name,
             status: self.status,
@@ -639,13 +746,16 @@ impl NewRequestEntry {
             provider,
             // 双名透传（trim 的理由与 provider 相同：空白不该造出一个
             // 「看起来不同的名字」）；空串语义 = 没有点名 / 没有发出去
-            client_model: self.client_model.trim().to_string(),
-            upstream_model: self.upstream_model.trim().to_string(),
+            client_model: clamp_model_name(self.client_model.trim()),
+            upstream_model: clamp_model_name(self.upstream_model.trim()),
             // 两个等级列同一口径：trim 后透传，空串 = 没有等级
             client_reasoning: self.client_reasoning.trim().to_string(),
             upstream_reasoning: self.upstream_reasoning.trim().to_string(),
-            // 决策快照透传（Null 或对象，原样入库 —— 形状由采集侧保证）
-            route: self.route,
+            // 请求 id 同一口径：规整控制字符并限长，空串 = 旧行或没采到
+            downstream_request_id: crate::server::core::upstream::usage::clamp_request_id(&self.downstream_request_id),
+            upstream_request_id: crate::server::core::upstream::usage::clamp_request_id(&self.upstream_request_id),
+            // 决策快照：非 2xx 保留全量，2xx 落精简摘要（保留全部会话、并发、改写与路由组摘要字段）
+            route: stored_route(self.route, route_failed),
             // ── 两个明细字段的归一（本次改造）───────────────────────
             // 都做「清掉空项 + 夹到合理形状」，让读侧（SQL false 编码、前端渲染）
             // 拿到的永远是可直接消费的表：
@@ -693,6 +803,11 @@ impl NewRequestEntry {
                     // 体字节数原样透传（None = 这一轮没发出去；采集侧的理由见 usage 的字段说明）
                     body_bytes: item.body_bytes,
                     error_policy: item.error_policy,
+                    parallel_batch: item.parallel_batch.filter(|text| !text.trim().is_empty()),
+                    parallel_outcome: item.parallel_outcome.filter(|text| !text.trim().is_empty()),
+                    proxy_mode: item.proxy_mode.filter(|text| !text.trim().is_empty()),
+                    proxy_label: item.proxy_label.filter(|text| !text.trim().is_empty()),
+                    proxy_addr: item.proxy_addr.filter(|text| !text.trim().is_empty()),
                 })
                 .collect(),
             sensitive_hits: self
@@ -731,7 +846,112 @@ impl NewRequestEntry {
             origin: normalize_origin_value(&self.origin),
             client_protocol: crate::server::core::upstream::usage::normalize_protocol(&self.client_protocol),
             upstream_protocol: crate::server::core::upstream::usage::normalize_protocol(&self.upstream_protocol),
+            is_stream: self.is_stream,
+            reasoning_tokens: token(self.reasoning_tokens),
+            decode_tokens: if discard_usage {
+                None
+            } else {
+                match (self.decode_tokens, self.decode_ms) {
+                    (Some(tokens), Some(ms)) if tokens > 0 && ms > 0 => Some(tokens),
+                    _ => None,
+                }
+            },
+            decode_ms: if discard_usage {
+                None
+            } else {
+                match (self.decode_tokens, self.decode_ms) {
+                    (Some(tokens), Some(ms)) if tokens > 0 && ms > 0 => Some(ms),
+                    _ => None,
+                }
+            },
+            decode_status: if discard_usage {
+                String::new()
+            } else {
+                normalize_decode_status(
+                    &self.decode_status,
+                    self.decode_tokens.zip(self.decode_ms).is_some_and(|(t, m)| t > 0 && m > 0),
+                )
+            },
         }
+    }
+}
+
+/// 2xx 摘要里保留的 `ordered` / `blocked` 条数。
+const ROUTE_SUMMARY_ENTRIES: usize = 3;
+
+/// 落库前的 `route` 瘦身：非 2xx 保留全量，2xx（含已响应后的断流）只保留精简摘要。
+///
+/// 刻意保留读侧 SQL、路由流画布、路由回放、辅助识图计费和并发展示所需的全部字段，
+/// 仅截短大候选数组（`ordered` / `blocked`）并省去 `configSnapshot.members` 冗长成员明细。
+fn stored_route(route: Value, keep_full: bool) -> Value {
+    if keep_full || !route.is_object() {
+        return route;
+    }
+    let Some(object) = route.as_object() else {
+        return route;
+    };
+    let mut kept = serde_json::Map::new();
+    for key in [
+        "scope", "strategy", "sticky", "priority", "stickyHit", "picked", "pickedCandidate",
+        "sessionId", "stickyId", "sessionSource",
+        "orderedTotal", "blockedTotal", "queuedTotal", "blockedByReason",
+        "visionCompatibility", "compactRoute", "titleRoute", "errorPolicyConfig", "parallel",
+    ] {
+        if let Some(value) = object.get(key) {
+            kept.insert(key.to_string(), value.clone());
+        }
+    }
+    if let Some(snapshot) = object.get("configSnapshot").and_then(Value::as_object) {
+        let mut compact_snapshot = serde_json::Map::new();
+        for key in [
+            "groupId", "groupName", "capturedAt", "scope", "strategy", "sticky",
+            "priority", "providerScope", "accountCount", "providerCount",
+        ] {
+            if let Some(value) = snapshot.get(key) {
+                compact_snapshot.insert(key.to_string(), value.clone());
+            }
+        }
+        if !compact_snapshot.is_empty() {
+            kept.insert("configSnapshot".into(), Value::Object(compact_snapshot));
+        }
+    }
+    if let Some(list) = object.get("ordered").and_then(Value::as_array) {
+        let picked = object.get("picked").and_then(Value::as_str).unwrap_or("");
+        let mut summary: Vec<Value> = list.iter().take(ROUTE_SUMMARY_ENTRIES).cloned().collect();
+        if !picked.is_empty() && !summary.iter().any(|item| item.get("id").and_then(Value::as_str) == Some(picked)) {
+            if let Some(found) = list.iter().find(|item| item.get("id").and_then(Value::as_str) == Some(picked)) {
+                if summary.len() >= ROUTE_SUMMARY_ENTRIES {
+                    summary.pop();
+                }
+                summary.push(found.clone());
+            }
+        }
+        kept.insert("ordered".into(), Value::Array(summary));
+    }
+    if let Some(list) = object.get("blocked").and_then(Value::as_array) {
+        kept.insert(
+            "blocked".into(),
+            Value::Array(list.iter().take(ROUTE_SUMMARY_ENTRIES).cloned().collect()),
+        );
+    }
+    kept.insert("compact".into(), Value::Bool(true));
+    Value::Object(kept)
+}
+
+fn normalize_decode_status(raw: &str, has_metrics: bool) -> String {
+    let trimmed = raw.trim();
+    if has_metrics {
+        return if trimmed == "estimated" {
+            "estimated".to_string()
+        } else {
+            "exact".to_string()
+        };
+    }
+    match trimmed {
+        "non_stream" | "too_short" | "upstream_burst" | "hidden_reasoning" | "no_data" => {
+            trimmed.to_string()
+        }
+        _ => String::new(),
     }
 }
 
@@ -774,6 +994,10 @@ pub struct RunningProgress {
     pub upstream_reasoning: String,
     /// 实际发给上游的协议（空串 = 尚未确定）
     pub upstream_protocol: String,
+    /// 下游请求头采集到的 Request ID（空串 = 没采到）
+    pub downstream_request_id: String,
+    /// 上游响应头采集到的 Request ID（覆盖式，空串 = 还没拿到或本次响应无追踪头）
+    pub upstream_request_id: String,
     /// 到此刻为止**已经发出去**的账号数（口径同 `TelemetrySnapshot::attempts`，
     /// 恒 ≥1；前端「重试」列的标签与悬停面板的「共 N 次尝试」读它）
     pub attempts: i64,
@@ -848,6 +1072,8 @@ pub struct DailyEntry {
     pub account_stats: Vec<AccountAccum>,
     #[serde(rename = "clientStats", default, skip_serializing_if = "Vec::is_empty")]
     pub(in crate::server::request_stats) client_stats: Vec<ClientAccum>,
+    #[serde(rename = "clientIpStats", default, skip_serializing_if = "Vec::is_empty")]
+    pub(in crate::server::request_stats) client_ip_stats: Vec<ClientIpAccum>,
     #[serde(rename = "apiKeyStats", default, skip_serializing_if = "Vec::is_empty")]
     pub(in crate::server::request_stats) api_key_stats: Vec<ApiKeyAccum>,
     /// 来源维度回填版本，旧行默认 0；用于一次性修正历史回填口径。
@@ -873,11 +1099,144 @@ impl DailyEntry {
             provider_stats: Vec::new(),
             account_stats: Vec::new(),
             client_stats: Vec::new(),
+            client_ip_stats: Vec::new(),
             api_key_stats: Vec::new(),
             source_stats_version: SOURCE_STATS_VERSION,
             cost_usd: 0.0,
             unpriced_requests: 0,
         }
+    }
+
+    /// 把模型维度夹回有界：当天总表与每把 Key 的分表各过一遍 [`bound_model_accum`]。
+    ///
+    /// 由 `aggregate::fold_into_daily` 在每条明细累加完之后调用 —— 那是聚合行在
+    /// 运行期唯一的累加入口（记账、整行重算、各路回填都从它走）。不经它直接写
+    /// 聚合行的只有一次性导入旧聚合文件、以及按明细重建后的回写，两者的输入要么
+    /// 是历史数据、要么已经过这里。
+    pub(super) fn bound_model_lists(&mut self) {
+        bound_model_accum(&mut self.model_tokens);
+        for client in &mut self.client_stats {
+            bound_model_accum(&mut client.models);
+        }
+        for key in &mut self.api_key_stats {
+            bound_model_accum(&mut key.models);
+        }
+        bound_client_ip_accum(&mut self.client_ip_stats);
+    }
+}
+
+/// 单日/区间内按客户端 IP 汇总的条目上限（与接口返回上限一致，避免异常高频随机 IP 撑爆聚合列）。
+const MAX_CLIENT_IP_ENTRIES: usize = 200;
+
+pub(super) fn bound_client_ip_accum(list: &mut Vec<ClientIpAccum>) {
+    if list.len() <= MAX_CLIENT_IP_ENTRIES {
+        return;
+    }
+    list.sort_by(|left, right| {
+        right
+            .usage
+            .tokens
+            .cmp(&left.usage.tokens)
+            .then(right.usage.requests.cmp(&left.usage.requests))
+            .then(left.ip.cmp(&right.ip))
+    });
+    list.truncate(MAX_CLIENT_IP_ENTRIES);
+}
+
+/// 一张按模型累计的表（当天的 `model_tokens`、每把 Key 的 `models` 分表）的条目上限。
+///
+/// 这张表每遇到一个**新名字**就长一条，而名字来自请求体。200 与筛选下拉的候选
+/// 上限（`MAX_FILTER_OPTIONS`）同口径：真实使用的模型名在几十个量级。
+const MAX_MODEL_ENTRIES: usize = 200;
+
+/// 同一张表序列化后的字节预算。
+///
+/// 条数没到上限，长名字一样能把一列撑大（名字上限 256 个字符，汉字是 3 字节）。
+/// 聚合行每次记账都要整行读出、累加、再整行写回，这两个数就是那笔开销的上界。
+const MAX_MODEL_TOKENS_BYTES: usize = 64 * 1024;
+
+/// 超出上限的条目并入的桶。
+const OVERFLOW_MODEL: &str = "其他";
+
+/// 「其他」桶连同数组括号在内序列化后的字节上界（键名、标点与四个数值合计不到 160）。
+const OVERFLOW_BUCKET_BYTES: usize = 256;
+
+/// 一个模型条目序列化后的字节**上界**：键名与标点 65 字节、四个数值最多 84 字节，
+/// 模型名每个字符转义后最多 6 字节（`\u00XX`）—— 留出余量按
+/// `160 + 6 × 名字字节数` 估，外加数组括号与逗号。
+///
+/// 只用来让记账热路径免掉一次序列化：上界没过预算的表一定装得下。
+fn model_accum_ceiling(list: &[ModelAccum]) -> usize {
+    list.iter().map(|item| item.model.len() * 6 + 160).sum::<usize>() + list.len() + 1
+}
+
+/// 把一张按模型累计的表夹回有界。
+///
+/// 条数与序列化字节数都没超限就原样返回（记账每次都走这里，常态下一次序列化都
+/// 不做；表里已带「其他」桶时允许 `MAX_MODEL_ENTRIES + 1` 条，避免触发归并后当日
+/// 后续每次正常请求都重复重排）。超了则先摘出已有的「其他」桶，再将真实模型按
+/// 「有真实 token 消耗优先 → 请求数 → token 数降序、名字升序」排一遍 —— 避免
+/// 大量 0-token 的 400/404 失败请求挤占名额 —— 保留排在前面、装得下的那些，其余
+/// 四个累计字段一并归入「其他」桶，各维之和仍等于总量。
+pub(super) fn bound_model_accum(list: &mut Vec<ModelAccum>) {
+    let has_overflow = list.iter().any(|item| item.model == OVERFLOW_MODEL);
+    let max_entries = MAX_MODEL_ENTRIES + usize::from(has_overflow);
+    if list.len() <= max_entries
+        && (model_accum_ceiling(list) <= MAX_MODEL_TOKENS_BYTES
+            || serde_json::to_vec(list).is_ok_and(|bytes| bytes.len() <= MAX_MODEL_TOKENS_BYTES))
+    {
+        return;
+    }
+    let mut overflow = ModelAccum {
+        model: OVERFLOW_MODEL.to_string(),
+        requests: 0,
+        tokens: 0,
+        cost_usd: 0.0,
+        unpriced_requests: 0,
+    };
+    let mut has_bucket_data = false;
+    let mut idx = 0;
+    while idx < list.len() {
+        if list[idx].model == OVERFLOW_MODEL {
+            let existing = list.swap_remove(idx);
+            overflow.requests += existing.requests;
+            overflow.tokens += existing.tokens;
+            overflow.cost_usd += existing.cost_usd;
+            overflow.unpriced_requests += existing.unpriced_requests;
+            has_bucket_data = true;
+        } else {
+            idx += 1;
+        }
+    }
+    list.sort_by(|left, right| {
+        (right.tokens > 0)
+            .cmp(&(left.tokens > 0))
+            .then(right.requests.cmp(&left.requests))
+            .then(right.tokens.cmp(&left.tokens))
+            .then(left.model.cmp(&right.model))
+    });
+    // 字节数只算保留候选（排序后的前 MAX_MODEL_ENTRIES 个）：让位的那一段不参与预算
+    let sizes: Vec<usize> = list
+        .iter()
+        .take(MAX_MODEL_ENTRIES)
+        .map(|item| serde_json::to_vec(item).map_or(0, |bytes| bytes.len()))
+        .collect();
+    // 保留前 `keep` 个，其余并入「其他」；字节预算按「保留条目 + 桶 + 两者之间的逗号」算
+    let mut keep = MAX_MODEL_ENTRIES.min(list.len());
+    let mut used: usize = sizes[..keep].iter().sum();
+    while keep > 0 && used + keep + OVERFLOW_BUCKET_BYTES > MAX_MODEL_TOKENS_BYTES {
+        keep -= 1;
+        used -= sizes[keep];
+    }
+    for item in list.drain(keep..) {
+        overflow.requests += item.requests;
+        overflow.tokens += item.tokens;
+        overflow.cost_usd += item.cost_usd;
+        overflow.unpriced_requests += item.unpriced_requests;
+        has_bucket_data = true;
+    }
+    if has_bucket_data {
+        list.push(overflow);
     }
 }
 
@@ -939,6 +1298,8 @@ pub struct AccountAccum {
     pub account_id: String,
     #[serde(rename = "accountName", default)]
     pub account_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub provider: String,
     #[serde(default)]
     pub requests: i64,
     #[serde(default)]
@@ -949,6 +1310,20 @@ pub struct AccountAccum {
     pub cost_usd: f64,
     #[serde(rename = "unpricedRequests", default)]
     pub unpriced_requests: i64,
+}
+
+/// 统计摘要模式（供 `/api/stats/requests` 控制聚合代价）。
+///
+/// - `Full`：完整统计（含 `stream` / `costUsd`），保留给测试与全量摘要调用方；
+/// - `Facets`：仅统计列表顶部快捷chips需要的计数（失败 / 进行中 / 非流式 / 重试 / 敏感词 / 隐私脱敏），
+///   可完全命中局部覆盖索引，避免扫百万级请求表 heap；
+/// - `None`：仅返回列表行与匹配计数（用于 1s/5s/20s 后台角标轮询及移动端列表）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SummaryMode {
+    #[default]
+    Full,
+    Facets,
+    None,
 }
 
 /// 明细查询条件（「模型请求日志」页用）——
@@ -968,6 +1343,8 @@ pub struct RequestQuery {
     pub provider: Option<String>,
     /// Some("") 精确匹配未记录客户端，None 不过滤。
     pub client: Option<String>,
+    /// 精确匹配客户端 IP（`client_ip` 列）；None 不过滤。
+    pub client_ip: Option<String>,
     /// key:<id> / env / none / unknown，与报表的 filterValue 同口径。
     pub api_key: Option<String>,
     pub production_only: bool,
@@ -980,8 +1357,14 @@ pub struct RequestQuery {
     pub end: Option<i64>,
     /// 来源通道筛选：`"gateway"` / `"local_direct"` / None（全部）。
     pub origin: Option<String>,
+    /// 传输方式筛选：`"stream"` / `"non_stream"` / None（全部）。
+    pub stream: Option<String>,
+    /// 网关处理事件筛选：`"retry"` / `"sensitive"` / `"privacy"` / None（全部）。
+    pub event: Option<String>,
     /// `view=list` 时仅查询表格展示列与轻量标记，大字段（路由回放 / 重试链 / 脱敏词 / 证据）点开详情再查。
     pub list_only: bool,
+    /// 摘要计算模式（由 `summary=0|facets|full` 控制，缺省为 `Full` 保持向后兼容）。
+    pub summary_mode: SummaryMode,
 }
 
 /// 列表页轻量行结构：不解码 `route` / `attempt_details` / `sensitive_hits` / `client_evidence` 大字段，只保留摘要标记。
@@ -1020,7 +1403,9 @@ pub(super) struct RequestListRow {
     pub has_route: bool,
     pub vision_mode: String,
     pub has_sensitive_hits: bool,
+    pub sensitive_hit_count: i64,
     pub has_privacy_hits: bool,
+    pub privacy_hit_count: i64,
     pub privacy_action: String,
     pub has_process_facts: bool,
     pub internal_retries: i64,
@@ -1030,4 +1415,66 @@ pub(super) struct RequestListRow {
     pub origin: String,
     pub client_protocol: String,
     pub upstream_protocol: String,
+    pub is_stream: Option<bool>,
+    pub reasoning_tokens: i64,
+    pub decode_tokens: Option<i64>,
+    pub decode_ms: Option<i64>,
+    pub decode_status: String,
+    pub downstream_request_id: String,
+    pub upstream_request_id: String,
+    pub service_tier_json: String,
+    pub client_ip: String,
+}
+
+#[cfg(test)]
+mod route_summary_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn stored_route_compacts_2xx_while_preserving_replay_and_flow_fields() {
+        let route = json!({
+            "strategy": "order",
+            "sticky": "session",
+            "priority": "sticky_first",
+            "stickyHit": true,
+            "sessionId": "sess-1",
+            "stickyId": "sess-1",
+            "sessionSource": "header",
+            "picked": "a4",
+            "ordered": [
+                {"id": "a1"}, {"id": "a2"}, {"id": "a3"}, {"id": "a4"}, {"id": "a5"}
+            ],
+            "blocked": [
+                {"id": "b1"}, {"id": "b2"}, {"id": "b3"}, {"id": "b4"}
+            ],
+            "orderedTotal": 5,
+            "blockedTotal": 4,
+            "queuedTotal": 1,
+            "blockedByReason": {"cooldown": 4},
+            "parallel": {"enabled": true, "concurrency": 2},
+            "visionCompatibility": {"mode": "assist_call"},
+            "configSnapshot": {
+                "groupId": "grp-1",
+                "groupName": "Pro",
+                "members": [{"id": "m1"}, {"id": "m2"}]
+            }
+        });
+        let compact = stored_route(route.clone(), false);
+        assert_eq!(compact["compact"], true);
+        assert_eq!(compact["sessionId"], "sess-1");
+        assert_eq!(compact["stickyId"], "sess-1");
+        assert_eq!(compact["priority"], "sticky_first");
+        assert_eq!(compact["parallel"]["concurrency"], 2);
+        assert_eq!(compact["visionCompatibility"]["mode"], "assist_call");
+        assert_eq!(compact["configSnapshot"]["groupId"], "grp-1");
+        assert!(compact["configSnapshot"].get("members").is_none());
+        let ordered = compact["ordered"].as_array().expect("ordered array");
+        assert_eq!(ordered.len(), 3);
+        assert!(ordered.iter().any(|item| item["id"] == "a4"), "最终选中的候选必须保留在摘要内");
+        assert_eq!(compact["blocked"].as_array().expect("blocked array").len(), 3);
+
+        let full = stored_route(route.clone(), true);
+        assert_eq!(full, route, "非 2xx 失败必须保留完整路由快照");
+    }
 }

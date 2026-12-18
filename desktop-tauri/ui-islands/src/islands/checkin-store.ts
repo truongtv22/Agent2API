@@ -85,7 +85,8 @@ export type GrowthTask = {
 /** 本页用到的壳侧接口（`bridge.rs` 的签到那一段） */
 type CheckinBridge = {
   getCheckinCenter?: () => Promise<CheckinCenter | null | undefined>
-  checkinAllAccounts?: (id?: string) => Promise<CheckinRunResult | null | undefined>
+  checkinAllAccounts?: (arg?: string | { id?: string; provider?: string; providers?: string[] }) => Promise<CheckinRunResult | null | undefined>
+  updateAccount?: (id: string, patch: Record<string, unknown>) => Promise<unknown>
   runCheckinActivity?: (id: string, mode: string) => Promise<CheckinRunResult | null | undefined>
   getCheckinActivityStatus?: (id: string) => Promise<ActivityRunStatus | undefined>
   resetCheckinActivity?: (id: string) => Promise<{ cleared?: string[]; message?: string } | null | undefined>
@@ -159,6 +160,7 @@ type CheckinRunResult = CheckinResultRow & {
 
 type SharedWindow = {
   workbuddyDesktop?: CheckinBridge
+  wbZcodeClaimVerification?: { watch?: (accountId?: string) => () => void }
   wbApp?: {
     /** 切页 / 刷新时由壳调用；本页只在自己可见时轮询 */
     readonly currentPage?: string
@@ -434,18 +436,36 @@ async function run<T>(
   }
 }
 
-/** 全部签到（`id` 为空 = 签全部可签账号） */
-export async function runAllCheckin(accountId?: string): Promise<void> {
+/** 全部签到（`accountId` 为空且 `provider` 为空 = 签全部可签账号；给了 `provider` 则只签该分类） */
+export async function runAllCheckin(accountId?: string, provider?: string): Promise<void> {
   if (store.runningAll) return
   patch({ runningAll: true })
+  const stopWatch = (window as unknown as SharedWindow).wbZcodeClaimVerification?.watch?.(accountId)
   try {
-    const result = await bridge().checkinAllAccounts?.(accountId)
+    const arg = accountId ? accountId : provider ? { provider } : undefined
+    const result = await bridge().checkinAllAccounts?.(arg)
     reportRunResult(result)
   } catch (error) {
     toast(`签到失败：${errorMessage(error)}`, 'err')
   } finally {
+    stopWatch?.()
     patch({ runningAll: false, recordsStale: true })
     await loadCenter(true)
+  }
+}
+
+/** 切换单账号「参与签到」开关（关闭后跳过定时与全部签到，不影响手动单签） */
+export async function toggleAccountCheckinEnabled(accountId: string, enabled: boolean): Promise<void> {
+  if (store.saving) return
+  patch({ saving: true })
+  try {
+    await bridge().updateAccount?.(accountId, { checkinEnabled: enabled })
+    toast(t(enabled ? '已开启该账号参与签到' : '已关闭该账号参与签到'), 'ok')
+    await loadCenter(true)
+  } catch (error) {
+    toast(`${t('保存失败')}：${errorMessage(error)}`, 'err')
+  } finally {
+    patch({ saving: false })
   }
 }
 
@@ -456,6 +476,9 @@ export async function signSingle(accountId: string, mode: string): Promise<void>
   const next = new Set(store.signing)
   next.add(key)
   patch({ signing: next })
+  const stopWatch = mode === 'checkin'
+    ? (window as unknown as SharedWindow).wbZcodeClaimVerification?.watch?.(accountId)
+    : undefined
   try {
     const result = mode === 'checkin'
       ? await bridge().checkinAllAccounts?.(accountId)
@@ -464,6 +487,7 @@ export async function signSingle(accountId: string, mode: string): Promise<void>
   } catch (error) {
     toast(`签到失败：${errorMessage(error)}`, 'err')
   } finally {
+    stopWatch?.()
     const after = new Set(store.signing)
     after.delete(key)
     patch({ signing: after, recordsStale: true })
@@ -558,12 +582,14 @@ export async function removeScheduleEntry(id: string): Promise<void> {
 export async function runScheduleEntry(id: string): Promise<void> {
   if (store.runningScheduleId) return
   patch({ runningScheduleId: id })
+  const stopWatch = (window as unknown as SharedWindow).wbZcodeClaimVerification?.watch?.()
   try {
     const result = await bridge().runCheckinSchedule?.(id)
     reportRunResult(result)
   } catch (error) {
     toast(`执行失败：${errorMessage(error)}`, 'err')
   } finally {
+    stopWatch?.()
     patch({ runningScheduleId: null, recordsStale: true })
     await loadCenter(true)
   }

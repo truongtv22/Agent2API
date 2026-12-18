@@ -77,7 +77,7 @@ impl Catalog {
     ) -> String {
         let manifest = self.manifest(rules, provider);
         let candidates = rules.mappings.iter().filter(|mapping| {
-            mapping.alias.eq_ignore_ascii_case(alias)
+            mapping.alias == alias
                 && mapping
                     .provider
                     .as_deref()
@@ -91,6 +91,27 @@ impl Catalog {
                     catalog::entry_id_in_manifest(&manifest, &mapping.target)
                         .is_some_and(|id| id.eq_ignore_ascii_case(target))
                 })
+            })
+            .or_else(|| {
+                if alias.eq_ignore_ascii_case(target) {
+                    return None;
+                }
+                let fallback = rules.mappings.iter().filter(|mapping| {
+                    mapping.alias.eq_ignore_ascii_case(alias)
+                        && mapping
+                            .provider
+                            .as_deref()
+                            .map_or(true, |owner| owner.eq_ignore_ascii_case(provider))
+                });
+                fallback
+                    .clone()
+                    .find(|mapping| mapping.target.eq_ignore_ascii_case(target))
+                    .or_else(|| {
+                        fallback.clone().find(|mapping| {
+                            catalog::entry_id_in_manifest(&manifest, &mapping.target)
+                                .is_some_and(|id| id.eq_ignore_ascii_case(target))
+                        })
+                    })
             })
             .map(|mapping| mapping.target.clone())
             .unwrap_or_else(|| target.to_string())
@@ -112,12 +133,14 @@ impl ModelRules {
         alias: &str,
         manifest: &[Value],
     ) -> Option<&'a Mapping> {
-        if manifest
+        if let Some(native) = manifest
             .iter()
-            .any(|item| model_id(item).eq_ignore_ascii_case(alias))
-            && self.default_enabled(provider, alias)
+            .find(|item| model_id(item).eq_ignore_ascii_case(alias))
+            .map(model_id)
         {
-            return None;
+            if self.default_enabled(provider, &native) {
+                return None;
+            }
         }
         let prefix =
             crate::server::core::providers::cline::models::Pool::from_provider_id(provider)
@@ -125,12 +148,17 @@ impl ModelRules {
         self.mappings
             .iter()
             .filter(|mapping| {
-                mapping.alias.eq_ignore_ascii_case(alias)
-                    && !mapping.alias.eq_ignore_ascii_case(&mapping.target)
-                    && mapping
+                if !mapping.alias.eq_ignore_ascii_case(alias)
+                    || !mapping
                         .provider
                         .as_deref()
                         .map_or(true, |owner| owner.eq_ignore_ascii_case(provider))
+                {
+                    return false;
+                }
+                let canonical = catalog::entry_id_in_manifest(manifest, &mapping.target)
+                    .unwrap_or_else(|| mapping.target.clone());
+                mapping.alias != canonical && mapping.alias != mapping.target
             })
             .filter_map(|mapping| self.binding(provider, &mapping.alias, &mapping.target))
             .filter(|mapping| mapping.enabled)
@@ -138,6 +166,7 @@ impl ModelRules {
                 let target = catalog::entry_id_in_manifest(manifest, &mapping.target);
                 (
                     target.is_none(),
+                    mapping.alias != alias,
                     mapping.provider.is_none(),
                     !target.as_deref().is_some_and(|target| {
                         prefix.is_some_and(|prefix| target.starts_with(prefix))
@@ -153,16 +182,16 @@ impl ModelRules {
         target: &str,
         manifest: &[Value],
     ) -> bool {
-        if alias.eq_ignore_ascii_case(target) {
-            return self.default_enabled(provider, target);
+        let canonical = catalog::entry_id_in_manifest(manifest, target)
+            .unwrap_or_else(|| target.to_string());
+        if alias == canonical {
+            return self.default_enabled(provider, &canonical);
         }
         self.selected_mapping(provider, alias, manifest)
             .is_some_and(|mapping| {
                 let selected = catalog::entry_id_in_manifest(manifest, &mapping.target)
                     .unwrap_or_else(|| mapping.target.clone());
-                let target = catalog::entry_id_in_manifest(manifest, target)
-                    .unwrap_or_else(|| target.to_string());
-                selected.eq_ignore_ascii_case(&target)
+                mapping.alias == alias && selected.eq_ignore_ascii_case(&canonical)
             })
     }
 }
@@ -212,11 +241,12 @@ pub(super) fn put_binding(
     alias: &str,
     target: &str,
     reasoning: Option<Option<&str>>,
+    owned_by: Option<Option<&str>>,
     enabled: Option<bool>,
 ) {
     let inherited = provider.and_then(|owner| rules.binding(owner, alias, target).cloned());
     let index = rules.mappings.iter().position(|mapping| {
-        mapping.alias.eq_ignore_ascii_case(alias)
+        mapping.alias == alias
             && mapping.target.eq_ignore_ascii_case(target)
             && mapping
                 .provider
@@ -235,6 +265,9 @@ pub(super) fn put_binding(
             reasoning: inherited
                 .as_ref()
                 .and_then(|mapping| mapping.reasoning.clone()),
+            owned_by: inherited
+                .as_ref()
+                .and_then(|mapping| mapping.owned_by.clone()),
             enabled: inherited.as_ref().map_or(true, |mapping| mapping.enabled),
         });
         let Some(mapping) = rules.mappings.last_mut() else {
@@ -244,6 +277,9 @@ pub(super) fn put_binding(
     };
     if let Some(reasoning) = reasoning {
         mapping.reasoning = reasoning.and_then(super::normalize_reasoning);
+    }
+    if let Some(owned_by) = owned_by {
+        mapping.owned_by = owned_by.and_then(crate::server::core::models::normalize_owned_by);
     }
     if let Some(enabled) = enabled {
         mapping.enabled = enabled;
@@ -262,7 +298,7 @@ pub(super) fn set_default(
     } else {
         set_membership(&mut rules.disabled, Some(provider), id, true);
     }
-    put_binding(rules, Some(provider), id, id, None, Some(enabled));
+    put_binding(rules, Some(provider), id, id, None, None, Some(enabled));
 }
 
 pub(super) fn enable_exclusive(
@@ -273,33 +309,45 @@ pub(super) fn enable_exclusive(
     target: &str,
 ) {
     let manifest = catalog.manifest(rules, provider);
-    if !alias.eq_ignore_ascii_case(target)
-        && manifest
-            .iter()
-            .any(|item| model_id(item).eq_ignore_ascii_case(alias))
+    let canonical_target = catalog::entry_id_in_manifest(&manifest, target)
+        .unwrap_or_else(|| target.to_string());
+    if let Some(native) = manifest
+        .iter()
+        .find(|item| model_id(item).eq_ignore_ascii_case(alias))
+        .map(model_id)
     {
-        set_default(rules, catalog, provider, alias, false);
+        if alias != native {
+            set_default(rules, catalog, provider, &native, false);
+        }
     }
     let rivals = rules
         .mappings
         .iter()
         .filter(|mapping| {
             mapping.alias.eq_ignore_ascii_case(alias)
-                && !mapping.target.eq_ignore_ascii_case(target)
+                && !(mapping.alias == alias && mapping.target.eq_ignore_ascii_case(target))
                 && mapping
                     .provider
                     .as_deref()
                     .map_or(true, |owner| owner.eq_ignore_ascii_case(provider))
         })
-        .map(|mapping| mapping.target.clone())
+        .map(|mapping| (mapping.alias.clone(), mapping.target.clone()))
         .collect::<Vec<_>>();
-    for rival in rivals {
-        put_binding(rules, Some(provider), alias, &rival, None, Some(false));
+    for (rival_alias, rival_target) in rivals {
+        put_binding(
+            rules,
+            Some(provider),
+            &rival_alias,
+            &rival_target,
+            None,
+            None,
+            Some(false),
+        );
     }
-    if alias.eq_ignore_ascii_case(target) {
-        set_default(rules, catalog, provider, target, true);
+    if alias == canonical_target {
+        set_default(rules, catalog, provider, &canonical_target, true);
     } else {
-        put_binding(rules, Some(provider), alias, target, None, Some(true));
+        put_binding(rules, Some(provider), alias, target, None, None, Some(true));
     }
 }
 
@@ -312,14 +360,15 @@ pub(super) fn normalize_name(
     let manifest = catalog.manifest(rules, provider);
     let default = manifest
         .iter()
-        .any(|item| model_id(item).eq_ignore_ascii_case(alias))
-        && rules.default_enabled(provider, alias);
-    let selected = if default {
-        Some(alias.to_string())
+        .find(|item| model_id(item).eq_ignore_ascii_case(alias))
+        .map(model_id)
+        .filter(|native| rules.default_enabled(provider, native));
+    let selected = if let Some(native) = default {
+        Some((native.clone(), native))
     } else {
         rules
             .selected_mapping(provider, alias, &manifest)
-            .map(|mapping| mapping.target.clone())
+            .map(|mapping| (mapping.alias.clone(), mapping.target.clone()))
     };
     let rivals = rules
         .mappings
@@ -327,18 +376,26 @@ pub(super) fn normalize_name(
         .filter(|mapping| {
             mapping.alias.eq_ignore_ascii_case(alias)
                 && mapping.enabled
-                && !selected
-                    .as_deref()
-                    .is_some_and(|target| mapping.target.eq_ignore_ascii_case(target))
+                && !selected.as_ref().is_some_and(|(sel_alias, sel_target)| {
+                    mapping.alias == *sel_alias && mapping.target.eq_ignore_ascii_case(sel_target)
+                })
                 && mapping
                     .provider
                     .as_deref()
                     .map_or(true, |owner| owner.eq_ignore_ascii_case(provider))
         })
-        .map(|mapping| mapping.target.clone())
+        .map(|mapping| (mapping.alias.clone(), mapping.target.clone()))
         .collect::<Vec<_>>();
-    for target in rivals {
-        put_binding(rules, Some(provider), alias, &target, None, Some(false));
+    for (rival_alias, rival_target) in rivals {
+        put_binding(
+            rules,
+            Some(provider),
+            &rival_alias,
+            &rival_target,
+            None,
+            None,
+            Some(false),
+        );
     }
 }
 
@@ -350,11 +407,13 @@ pub(super) fn active_conflict(
     target: &str,
 ) -> bool {
     let manifest = catalog.manifest(rules, provider);
-    (manifest
+    manifest
         .iter()
-        .any(|item| model_id(item).eq_ignore_ascii_case(alias))
-        && !alias.eq_ignore_ascii_case(target)
-        && rules.default_enabled(provider, alias))
+        .find(|item| model_id(item).eq_ignore_ascii_case(alias))
+        .map(model_id)
+        .is_some_and(|native| {
+            !native.eq_ignore_ascii_case(target) && rules.default_enabled(provider, &native)
+        })
         || rules
             .selected_mapping(provider, alias, &manifest)
             .is_some_and(|mapping| !mapping.target.eq_ignore_ascii_case(target))

@@ -1,5 +1,6 @@
 import * as React from 'react'
 import { mountOnPage } from '../island-lazy'
+import { IslandErrorBoundary } from '../island-error-boundary'
 import { createRoot } from 'react-dom/client'
 import { Badge, Empty, SegmentedControl, type SegmentedControlOption, PageHeader, PageTitle, PageDescription } from '@ui'
 import { updateCachedDisplay } from './model-pricing'
@@ -19,6 +20,7 @@ import { ReportUsageDonuts } from './report/usage-donuts'
 import { applyReportMerge, readMergeRules, saveMergeRules, type MergeRules } from './report/report-merge'
 import { SourceStatsPanel } from './report/source-stats'
 import { ReportDailyTrend } from './report/daily-trend-panel'
+import { CreditPanel, type CreditReport } from './report/credit-panel'
 import { DateRangeFields } from './date-range-fields'
 import { updateCustomRange } from '../../../ui-shared/date-range'
 import { PageAutoRefresh, pageRefreshStore, usePageAutoRefresh } from './page-auto-refresh'
@@ -32,12 +34,23 @@ type IntervalTask = { id?: string; enabled?: boolean; interval?: number; unit?: 
 
 /** 本页用到的壳侧接口（见 bridge.rs 的统计那一段） */
 type StatsBridge = {
-  /** GET /api/stats/summary?range=<档位>[&startDate=&endDate=&origin=] */
-  getStatsSummary(range: string, dates?: CustomRange, options?: { apiKey?: string; client?: string; origin?: string }): Promise<StatsSummary | null | undefined>
+  /** GET /api/stats/summary?range=<档位>[&startDate=&endDate=&origin=&view=] */
+  getStatsSummary(range: string, dates?: CustomRange, options?: { apiKey?: string; client?: string; origin?: string; view?: string }): Promise<StatsSummary | null | undefined>
+  /** GET /api/stats/credits?range=<档位>[&startDate=&endDate=]（积分报表；老版本后端没有这个方法，用前先判空） */
+  getStatsCredits?(range: string, dates?: CustomRange): Promise<CreditReport | null | undefined>
 }
 
 /** 账号行徽章要读的那点账号信息（wbApp 状态里的一条） */
-type AccountLike = { id?: string; provider?: string; edition?: string; editionLabel?: string }
+type AccountLike = {
+  id?: string
+  displayName?: string
+  nickname?: string
+  name?: string
+  email?: string
+  provider?: string
+  edition?: string
+  editionLabel?: string
+}
 
 /**
  * window 上由其它脚本 / 其它岛挂载的共享桥。
@@ -143,22 +156,46 @@ function TipQ({ text }: { text: string }) {
 }
 
 /**
+ * 从本机直连虚拟账号 ID（`local-direct:<provider>:<identity>`）提取提供商 ID，
+ * 兜底旧版后端未返回 `provider` 字段的情况。
+ */
+function inferLocalDirectProvider(accountId: string): string {
+  if (!accountId.startsWith('local-direct:')) return ''
+  const seg = accountId.slice('local-direct:'.length).split(':')[0]?.trim() || ''
+  return seg && seg.toLowerCase() !== 'unknown' ? seg : ''
+}
+
+/**
  * 账号行的提供商徽章：与账号页「提供商」列**同一枚**（`pbadge p-<provider>`，配色按
  * provider id 生成，带 edition 的家把「国际版 / 国内版」拼在同一枚里，判定走
  * wbAccountsModel.editionSuffix）。
  *
- * 查的是**当前账号表**（wbApp 的状态）：报表聚合里没有 provider 维度，后端补这一维要动记账
- * 链路且历史数据没有；而「这条账号属于哪家」现查现用就是准确的。账号已删除（聚合里的历史名字
- * 快照）或后端的「未知账号」行查不到归属，不给徽章 —— 空壳徽章是噪音。
+ * 优先匹配当前账号表（保留国内版 / 国际版等账号级后缀），未命中时（本机直连 Antigravity、
+ * 插件停用隐藏账号、已删除账号或首屏账号表未到达）回退到后端返回的 provider / providerLabel
+ * 与 `local-direct:<provider>:` 前缀；仅对真正没有归属的「未知账号」省略徽章。
  */
-function ProviderBadge({ accountId }: { accountId: string }) {
-  const account = (shared().wbApp?.getState?.()?.accounts?.accounts || [])
-    .find(item => item?.id === accountId)
-  const provider = typeof account?.provider === 'string' ? account.provider : ''
+function ProviderBadge({ accountId, provider: rowProvider, providerLabel: rowProviderLabel }: {
+  accountId: string
+  provider?: string
+  providerLabel?: string
+}) {
+  const account = accountId
+    ? (shared().wbApp?.getState?.()?.accounts?.accounts || []).find(item => item?.id === accountId)
+    : undefined
+  const provider = (typeof account?.provider === 'string' && account.provider.trim())
+    || (typeof rowProvider === 'string' && rowProvider.trim())
+    || inferLocalDirectProvider(accountId)
   if (!provider) return null
-  const label = shared().wbProviders?.labelOf?.(provider) || provider
+  const catalogLabel = shared().wbProviders?.labelOf?.(provider) || ''
+  const rawLabel = (catalogLabel && catalogLabel !== provider ? catalogLabel : '')
+    || (typeof rowProviderLabel === 'string' ? rowProviderLabel.trim() : '')
+    || catalogLabel
+    || provider
   const suffix = (account && shared().wbAccountsModel?.editionSuffix?.(account)) || ''
-  const text = suffix ? `${label} ${suffix}` : label
+  const displayLabel = t(rawLabel)
+  const text = suffix && !rawLabel.includes(suffix) && !displayLabel.includes(suffix)
+    ? `${displayLabel} ${suffix}`
+    : displayLabel
   return <Badge variant='outline' shape='tag' className={`pbadge p-${provider}`} title={t('提供商：{text}', { text })}>{text}</Badge>
 }
 
@@ -176,8 +213,19 @@ type PageData = { summary: StatsSummary | null; error: string | null }
 
 const EMPTY_DATA: PageData = { summary: null, error: null }
 
+/**
+ * 积分报表的读数。与主报表分开学着放：两个接口各自成败，
+ * 积分接口挂了只让「积分消耗」那张卡显示错误，不该把整页换成错误态。
+ */
+type CreditData = { report: CreditReport | null; error: string | null }
+
+const EMPTY_CREDIT: CreditData = { report: null, error: null }
+
 function ReportPage() {
   const [data, setData] = React.useState<PageData>(EMPTY_DATA)
+  const [credit, setCredit] = React.useState<CreditData>(EMPTY_CREDIT)
+  /** 积分报表正在加载（首次）：之后的重拉不闪加载态，旧读数留在屏幕上直到新数据到 */
+  const [creditLoading, setCreditLoading] = React.useState(true)
   const [range, setRange] = React.useState<string>(readRange)
   const [origin, setOrigin] = React.useState<string>('all')
   /** 自定义区间（起止本地自然日）：只有档位选中「自定义」时随请求发出 */
@@ -187,7 +235,7 @@ function ReportPage() {
   const auto = usePageAutoRefresh('reportAutoRefresh')
   /** 单位口径（中文亿/万 ⇄ 英文 M/k）变了就整页重算：数值一个都没变，变的只是「怎么写成字」，
    *  所以拨一下开关是瞬时的 —— 不必重新拉一次报表 */
-  const [, setUnitsTick] = React.useState(0)
+  const [unitsTick, setUnitsTick] = React.useState(0)
 
   /** 当前档位：异步回调（loadPanel）必须立刻读到最新值，state 的更新要等下一次渲染，
    *  所以写入时同时落 ref 与 state，读一律走 ref.current */
@@ -210,6 +258,8 @@ function ReportPage() {
    */
   const signatureRef = React.useRef('')
   const loadingRef = React.useRef(0)
+  /** 积分报表的「最后一次请求胜出」序号（语义同 loadPanel 里的 seq；它写在回调里，这里声明在组件作用域） */
+  const creditSeq = React.useRef(0)
 
   const applyData = React.useCallback((next: PageData, signature: string) => {
     signatureRef.current = signature
@@ -217,6 +267,32 @@ function ReportPage() {
   }, [])
 
   /* ─── 加载 ─────────────────────────────── */
+
+  /**
+   * 拉一次积分报表。与主报表分开请求、由 loadPanel 带着一起走（换档位 / 改日期 / 轮询 /
+   * 切到本页都会经过 loadPanel，这样四条触发路径不用各写一遍）。
+   *
+   * 同样是「最后一次请求胜出」；老版本后端的桥上没有 getStatsCredits，那就整张卡不显示
+   * （credit 留在 EMPTY_CREDIT，JSX 里判 report 与 error 都为空即隐藏），不报错。
+   * 必须声明在 loadPanel 之前：那里引用了它（const 有暂时性死区）。
+   */
+  const loadCredits = React.useCallback(async (requested: string): Promise<void> => {
+    const api = shared().workbuddyDesktop
+    if (typeof api?.getStatsCredits !== 'function') return
+    const token = ++creditSeq.current
+    const dates = requested === CUSTOM_RANGE ? customRef.current : undefined
+    try {
+      const payload = await api.getStatsCredits(requested, dates)
+      if (token !== creditSeq.current) return
+      if (!payload || typeof payload !== 'object') throw new Error(t('后端未返回积分报表数据'))
+      setCredit({ report: payload, error: null })
+    } catch (error) {
+      if (token !== creditSeq.current) return
+      setCredit({ report: null, error: errorMessage(error) || t('未知错误') })
+    } finally {
+      if (token === creditSeq.current) setCreditLoading(false)
+    }
+  }, [])
 
   /**
    * 拉一次报表。不做互斥锁，而是「最后一次请求胜出」：用户连点几档范围时，用锁会把后面几次
@@ -230,6 +306,8 @@ function ReportPage() {
     // 自定义区间的两个日期跟在这条请求上（后端只在 range=custom 时读它们；
     // 其余档位不带，避免出现「档位与日期各说各话」的请求）
     const dates = requested === CUSTOM_RANGE ? customRef.current : undefined
+    // 积分报表跟着同一个档位走：不 await，它自己管自己的成败与加载态
+    void loadCredits(requested)
     try {
       const api = shared().workbuddyDesktop
       if (!api) throw new Error('后端桥不可用')
@@ -263,7 +341,7 @@ function ReportPage() {
     } finally {
       loadingRef.current -= 1
     }
-  }, [applyData])
+  }, [applyData, loadCredits])
 
   /** 外部直接塞一份数据（契约里的 render）：不带参数 = 只重绘（旧实现的能力，React 里状态
    *  没变就没有重绘的必要）；传 null 只清 lastSummary 的读数，视图不动（与旧实现 renderAll
@@ -390,17 +468,29 @@ function ReportPage() {
     [],
   )
   const summary = React.useMemo(
-    () => applyReportMerge(
-      rawSummary,
-      providerMergeRules,
-      modelMergeRules,
-      { unknownProvider: t('未知'), unknownModel: t('未知模型') },
-      lookupProviderLabel,
-    ),
-    [rawSummary, providerMergeRules, modelMergeRules, lookupProviderLabel],
+    () => {
+      const merged = applyReportMerge(
+        rawSummary,
+        providerMergeRules,
+        modelMergeRules,
+        { unknownProvider: t('未知'), unknownModel: t('未知模型') },
+        lookupProviderLabel,
+      )
+      return merged ? { ...merged } : merged
+    },
+    [rawSummary, providerMergeRules, modelMergeRules, lookupProviderLabel, unitsTick],
   )
-  // 概览小格的说明文字用后端回显的档位（与这份数据同一轮），后端没回显才退回本地档位
+  // 概览小格与来源透视均使用与当前 summary 严格同源的档位/来源，
+  // 防止切档位瞬间 range 先变、summary.startDate 后变触发两次重复明细请求。
   const rangeKey = summary && RANGES.includes(summary.range ?? '') ? (summary.range as string) : range
+  const summaryOrigin = summary?.origin || origin
+  const summaryDates = React.useMemo<CustomRange | undefined>(() => {
+    if (rangeKey !== CUSTOM_RANGE) return undefined
+    if (summary?.startDate && summary?.endDate) {
+      return { start: summary.startDate, end: summary.endDate }
+    }
+    return custom
+  }, [rangeKey, summary?.startDate, summary?.endDate, custom])
 
   // 契约里没有这一维（undefined）就整块隐藏；空数组是「这一维没数据」（给空态）
   const providerList: StatsGroup[] | null = summary && Array.isArray(summary.providers) ? summary.providers : null
@@ -409,10 +499,33 @@ function ReportPage() {
   const rawProviderList: StatsGroup[] | null = rawSummary && Array.isArray(rawSummary.providers) ? rawSummary.providers : null
   const rawModelList: StatsGroup[] | null = rawSummary && Array.isArray(rawSummary.models) ? rawSummary.models : null
 
-  /** 各板块的公共三态：错误态 / 正在加载 / 内容 */
-  const errorBlock = error ? placeholder(t('读取报表失败：{error}', { error }), 'empty report-error') : null
-  const loadingBlock = placeholder(t('正在加载…'))
+  /** 各板块的公共三态：错误态 / 正在加载 / 内容（memo 稳定引用，避免 setRange / setCredit 触发重图表无谓重绘） */
+  const errorBlock = React.useMemo(
+    () => (error ? placeholder(t('读取报表失败：{error}', { error }), 'empty report-error') : null),
+    [error],
+  )
+  const loadingBlock = React.useMemo(() => placeholder(t('正在加载…')), [])
   const loading = errorBlock ?? loadingBlock
+
+  const renderAccountBadge = React.useCallback(
+    (row: { id: string; provider?: string; providerLabel?: string }) => (
+      <ProviderBadge accountId={row.id} provider={row.provider} providerLabel={row.providerLabel} />
+    ),
+    [],
+  )
+
+  const resolveCreditLabel = React.useCallback((row: { id: string; label: string }) => {
+    const label = row.label.trim()
+    if (label && label !== row.id) return label
+    const account = (shared().wbApp?.getState?.()?.accounts?.accounts || []).find(item => item?.id === row.id)
+    if (account) {
+      for (const key of ['displayName', 'nickname', 'name', 'email'] as const) {
+        const text = typeof account[key] === 'string' ? account[key].trim() : ''
+        if (text) return text
+      }
+    }
+    return label || row.id
+  }, [])
 
   const modelColors = React.useMemo(() => modelColorMap(modelList || (summary?.cacheTrend24h || []).flatMap(hour =>
     (hour.models || []).map(row => ({ model: row.model, label: row.label, tokens: row.tokens })))), [modelList, summary?.cacheTrend24h])
@@ -441,7 +554,7 @@ function ReportPage() {
         {accountList ? (
           <RankPanel panelId='report-accounts-panel' listId='report-accounts' labelId='report-accounts-label'
             title={t('Top 账号')} tip={TIP_ACCOUNTS} rows={accountList}
-            badge={id => <ProviderBadge accountId={id} />} emptyText={t('所选范围内还没有账号用量')} />
+            badge={renderAccountBadge} emptyText={t('所选范围内还没有账号用量')} />
         ) : null}
         {providerList ? (
           <RankPanel panelId='report-providers-panel' listId='report-providers' labelId='report-providers-label'
@@ -449,6 +562,12 @@ function ReportPage() {
             emptyText={t('所选范围内还没有请求记录')} />
         ) : null}
       </div>
+
+      {/* ── 积分消耗（按账号 × 天的实测积分，紧跟账号排行；老版本后端没有这个接口时整卡不显示）── */}
+      {credit.report || credit.error ? (
+        <CreditPanel report={credit.report} error={credit.error} loading={creditLoading ? loadingBlock : null}
+          badge={renderAccountBadge} resolveLabel={resolveCreditLabel} />
+      ) : null}
 
       <ReportUsageDonuts
         models={modelList}
@@ -470,9 +589,9 @@ function ReportPage() {
       {(summary?.clients || summary?.apiKeys) ? (
         <SourceStatsPanel
           summary={summary}
-          range={range}
-          dates={range === CUSTOM_RANGE ? custom : undefined}
-          origin={origin}
+          range={rangeKey}
+          dates={summaryDates}
+          origin={summaryOrigin}
         />
       ) : null}
       </div>
@@ -538,7 +657,11 @@ function mount(): void {
   if (!section) return
   mounted = true
   section.replaceChildren()
-  createRoot(section).render(<ReportPage />)
+  createRoot(section).render(
+    <IslandErrorBoundary mode='page' scope='ReportPage'>
+      <ReportPage />
+    </IslandErrorBoundary>,
+  )
 }
 
 // 首次切到本页时才挂载（见 island-lazy）：隐藏页不在首屏渲染，也不拉数据。

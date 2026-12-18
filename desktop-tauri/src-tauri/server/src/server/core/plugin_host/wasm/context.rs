@@ -18,6 +18,7 @@ pub struct Shared {
     pub verification_slots: Arc<Semaphore>,
     pub(super) managed_tasks: super::managed_task::ExecutorSlot,
     pub(super) catpaw_turns: Arc<super::catpaw_turn::Registry>,
+    pub(super) antigravity_acp: Arc<super::antigravity_acp::AgyPool>,
     pub locks: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     pub sessions: Mutex<HashMap<String, (i64, Value)>>,
     pub session_memory: Mutex<HashMap<String, crate::server::core::runtime_capacity::Allocation>>,
@@ -31,7 +32,7 @@ impl Shared {
         Arc::new(Self {
             execution_slots: options.manifest.concurrency_hard_limit.map(|limit| Arc::new(Semaphore::new(limit))),
             verification_slots: Arc::new(Semaphore::new(4)), options,
-            managed_tasks: Default::default(), catpaw_turns: Default::default(), callbacks,
+            managed_tasks: Default::default(), catpaw_turns: Default::default(), antigravity_acp: Default::default(), callbacks,
             system_proxy_when_unset: AtomicBool::new(false),
             cancel: CancellationToken::new(), locks: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()), session_memory: Mutex::new(HashMap::new()), login_state: Mutex::new(Default::default()),
@@ -92,7 +93,6 @@ pub struct Context {
     pub(super) desktop_selected: bool,
     pub(super) supplied_credentials: Option<Value>,
     pub(super) supplied_cookie_file: Option<bytes::Bytes>,
-    pub(super) supplied_legacy_credentials: Option<Value>,
     pub(super) legacy_secret: Option<super::legacy_secret::Snapshot>,
     pub(super) conversation: Option<super::conversation::ConversationCall>,
     pub(super) http_rejection: Option<super::conversation::HttpRejectionObserver>,
@@ -107,6 +107,7 @@ pub struct Context {
     pub client_stream: Option<bool>,
     pub proxy: Value,
     pub proxy_selected: bool,
+    pub proxy_direct_override: bool,
     pub system_proxy_when_unset: bool,
     pub user_agent: Option<String>,
     pub trace: Value,
@@ -122,6 +123,8 @@ pub struct Context {
     pub guards: HashMap<String, OwnedMutexGuard<()>>,
     pub calls: u32,
     pub(super) spin_calls: u32,
+    /// 本次调用插件能接受的单条消息上限（字节）。实例化后由插件 SDK 上报的值覆盖；旧 SDK 沿用历史上限。
+    pub(super) message_limit: usize,
 }
 
 impl Context {
@@ -131,17 +134,20 @@ impl Context {
         Self {
             shared, call_deadline, account: params["account"].as_str().unwrap_or("").to_string(),
             identity: String::new(), origin_binding: None, usage_query: false, account_maintenance: false, verification: None, claim_owner: None, checkin_call: None, managed: None, kiro_execution: None,
-            desktop_import: None, desktop_launch: None, desktop_selected: false, supplied_credentials: None, supplied_cookie_file: None, supplied_legacy_credentials: None, legacy_secret: None, conversation: None, http_rejection: None, catpaw_material: None, doubao_turn: None, codearts_session: None, doubao_rewards: None,
+            desktop_import: None, desktop_launch: None, desktop_selected: false, supplied_credentials: None, supplied_cookie_file: None, legacy_secret: None, conversation: None, http_rejection: None, catpaw_material: None, doubao_turn: None, codearts_session: None, doubao_rewards: None,
             task_service: Default::default(), catpaw_service: Default::default(),
             flow: params["flow"].as_str().unwrap_or("").to_string(),
             session: params["session"].as_str().unwrap_or("").to_string(),
             client_stream: sink.as_ref().and_then(|_| params["client_stream"].as_bool()),
             proxy: params.get("proxy").cloned().unwrap_or(Value::Null),
-            proxy_selected: params.get("proxy").is_some(), system_proxy_when_unset, user_agent: None,
+            proxy_selected: params.get("proxy").is_some(),
+            proxy_direct_override: params["proxy_override"] == true && params["proxy"].is_null(),
+            system_proxy_when_unset, user_agent: None,
             trace: params.get("plugin_trace").cloned().unwrap_or(Value::Null),
             sink, head_sent: false, upstream_protocol_explicit: false, upstream_protocol_noted: false,
             resources: HashMap::new(), http_handles: HashMap::new(), converters: HashMap::new(),
             blobs: Default::default(), progress: Default::default(), guards: HashMap::new(), calls: 0, spin_calls: 0,
+            message_limit: super::LEGACY_MAX_MESSAGE,
         }
     }
 

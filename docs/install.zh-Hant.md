@@ -108,15 +108,15 @@ cd agent2api-server-linux-amd64      # 或解包後的目錄名
 sudo bash install.sh
 ```
 
-腳本會：建 `agent2api` 系統帳號（不允許登入）、裝程式到 `/opt/agent2api`、資料落
-`/var/lib/agent2api`、設定寫到 `/etc/agent2api/agent2api.env`、裝 systemd 單元並
-`enable + start`。
+腳本會：預設以**目前登入帳號**執行（不新建不可登入系統帳號；透過 `sudo` 執行自動取目前登入使用者，直接 `root` 登入則取 `root`；也可用 `sudo bash install.sh --user <使用者名稱>` 指定其他已存在的登入帳號），裝程式到 `/opt/agent2api`、資料落 `/var/lib/agent2api`、設定寫到 `/etc/agent2api/agent2api.env`、裝 systemd 單元並 `enable + start`。
+
+服務僅放行資料目錄與該使用者主目錄的讀寫權限（程式目錄、系統目錄與其他使用者主目錄仍維持唯讀保護），裝完即支援**遠端切換用戶端帳號、遠端設定伺服器用戶端、安裝 MCP/Skill 與伺服器直連用量採集**。如需完全隔離部署，建議使用 Docker。
 
 ```bash
-# 升級（保留資料與設定，舊二進位檔備份為 .bak）
+# 升級（保留資料與設定，舊二進位檔備份為 .bak；舊版隔離模式安裝會自動無損遷移至目前登入帳號）
 sudo bash install.sh --upgrade
 
-# 解除安裝（保留資料）；加 --purge 連資料與設定一起刪
+# 解除安裝（保留資料）；加 --purge 連資料與設定一起刪（絕不刪除個人登入帳號）
 sudo bash install.sh --uninstall
 
 # 日常管理
@@ -129,9 +129,9 @@ journalctl -u agent2api -f
 再結束，SSE 長連線不會被打斷）都已配好。設定改 `/etc/agent2api/agent2api.env`
 後 `systemctl restart agent2api` 生效。
 
-> **systemd 一鍵更新**：標準安裝已包含受限升級程式，在面板點擊「一鍵更新」並確認後，會下載、獨立驗證官方校驗值、備份替換、重新啟動並確認新版服務。帳號與設定保留，閘道繼續以一般帳號執行，程式目錄仍由 root 保護。
+> **systemd 一鍵更新**：標準安裝均包含受限升級程式，在面板點擊「一鍵更新」並確認後，會下載、獨立驗證官方校驗值、備份替換、重新啟動並確認新版服務。服務執行帳號、帳號資料與設定均保持不變，程式目錄始終由 root 保護。
 >
-> 舊安裝先下載包含本功能的新版伺服器套件，在新套件目錄執行一次 `sudo bash install.sh --upgrade`，補裝升級元件後即可使用。自訂服務帳號或安裝路徑不會被腳本強制改寫，繼續使用原部署方式升級。`AGENT2API_SYSTEMD_UPDATE=0` 可關閉面板入口；停用 `agent2api-updater.socket` 可停用升級元件。`AGENT2API_SELF_UPDATE` 仍為 Docker 專用，不要在裸機開啟。
+> 早期以隔離帳號 `agent2api` 安裝的機器，面板仍可正常一鍵更新；若需自動遷移至目前登入帳號以解鎖遠端用戶端功能，下載新版伺服器套件後在解壓目錄執行一次 `sudo bash install.sh --upgrade` 即可（保留全部帳號與設定）。非官方受管的自訂服務帳號或安裝路徑不會被腳本強制改寫，繼續使用原部署方式升級。`AGENT2API_SYSTEMD_UPDATE=0` 可關閉面板入口；停用 `agent2api-updater.socket` 可停用升級元件。`AGENT2API_SELF_UPDATE` 仍為 Docker 專用，不要在裸機開啟。
 >
 > 更新元件透過本機 socket 運作，不開放網路連接埠。發布策略與校驗資訊只從官網取得；獨立驗證需要代理時，可在 `/etc/agent2api/updater.env` 設定 `HTTPS_PROXY`。替換失敗會還原；新版啟動未確認成功時保留 `/opt/agent2api/.before-update-*` 恢復檔案並報告失敗，不自動回退資料庫。
 
@@ -160,10 +160,22 @@ http://<伺服器IP>:3065/
 | `AGENT2API_PROXY_API_KEY` | 預置一把閘道 Key，跳過「面板裡建第一把」 |
 | `AGENT2API_PROXY_HOME` | 資料目錄 |
 | `AGENT2API_HOST` / `AGENT2API_PROXY_PORT` | 監聽位址（預設 `0.0.0.0`）/ 連接埠（預設 `3065`） |
+| `AGENT2API_TLS_CERT` / `AGENT2API_TLS_KEY` | PEM 憑證鏈和未加密私密金鑰路徑。同時設定後，閘道和面板都使用 HTTPS，連接埠不變。兩者皆空時使用 HTTP，缺一項或載入失敗時拒絕啟動。 |
+| `AGENT2API_TRUSTED_PROXIES` | 可信反向代理 IP/CIDR 白名單（逗號分隔，如 `127.0.0.1/32,10.0.0.0/8`）。預設留空不信任轉發標頭；僅直連對端命中白名單時從 `X-Forwarded-For` 由右向左解析真實用戶端 IP |
+| `AGENT2API_GATEWAY_MAX_BODY_BYTES` | 推論請求本文上限（正整數位元組數，預設無限制）。超限時回傳 HTTP 413。 |
 | `AGENT2API_PANEL_PORT` | 面板分連接埠：管理面單獨監聽該連接埠，主連接埠只留 `/v1/*` |
 | `AGENT2API_ALLOW_NO_KEY` | 設 `1` 關閉 fail-closed（僅純內網） |
 | `AGENT2API_LOG_FILE` | 日誌檔路徑，預設 `{資料目錄}/logs/server.log` |
 | `AGENT2API_VERBOSE` | 設 `1` 開啟 debug 日誌 |
+| `AGENT2API_BUN_PATH` | 指定本機 Bun 執行檔絕對路徑（需 1.2.0+），用於執行第三方相容腳本外掛，優先級高於介面設定 |
+| `AGENT2API_AGY_MAX_POOLED_PROCS` | Antigravity `agy acp` 閒置行程池上限（預設 `4`，範圍 0~64；設為 `0` 時閒置行程用完即關） |
+| `AGENT2API_AGY_IDLE_TTL_SECS` | Antigravity `agy acp` 閒置行程逾時回收時間（秒，預設 `180`，範圍 10~3600） |
+
+**HTTPS**
+
+- 啟用後原連接埠只接受 HTTPS，HTTP 請求會中斷，不會自動重新導向。請把瀏覽器書籤、AI 用戶端和手機 App 的網址從 `http://` 改成 `https://`。本機 Agent 使用 `https://127.0.0.1` 時，用戶端必須信任憑證，且憑證須涵蓋該 IP。
+- 伺服器每 30 秒檢查檔案，Unix 也可傳送 `SIGHUP` 立即檢查。新憑證和私密金鑰相符後才用於新連線。更新失敗時保留舊憑證並重試，不影響現有連線。Docker 請以唯讀方式掛載整個憑證目錄（例如 `./certs:/tls:ro`），讓容器能看見續期時替換的檔案。
+- 在 Linux 上，`install.sh` 預設使用目前登入帳號執行 systemd 服務。若該帳號無法讀取 Certbot 的 `/etc/letsencrypt/live` 或 `archive` 目錄，請在續期後將憑證鏈和私密金鑰部署到服務帳號可讀的專用目錄（如 `/etc/agent2api/tls`），並限制私密金鑰的讀取權限。只有啟用 HTTPS 才會處理 `SIGHUP`，HTTP 模式下傳送此訊號預設會終止程序。
 
 Linux 寫在 `/etc/agent2api/agent2api.env`；Windows 改服務登錄檔的
 `HKLM\SYSTEM\CurrentControlSet\Services\Agent2API\Environment`（`install-service.ps1`
@@ -208,11 +220,17 @@ services:
 | `AGENT2API_ADMIN_USER` + `AGENT2API_ADMIN_PASSWORD` | 預置管理員帳號密碼（密碼明文填，啟動時自動轉雜湊）；不填走面板註冊 |
 | `AGENT2API_PANEL_PORT` | 面板分連接埠：設定後面板（介面 + `/api/*`）單獨監聽該連接埠，公網只映射主連接埠即可把管理面留在內網（面板連接埠綁定迴環位址，寫 `127.0.0.1:3066:3066`） |
 | `AGENT2API_HOST` / `AGENT2API_PROXY_PORT` | 監聽位址（預設 `0.0.0.0`）/ 連接埠（預設 `3065`） |
+| `AGENT2API_TLS_CERT` / `AGENT2API_TLS_KEY` | PEM 憑證鏈和未加密私密金鑰路徑。同時設定後，閘道和面板都使用 HTTPS，連接埠不變。兩者皆空時使用 HTTP，缺一項或載入失敗時拒絕啟動。 |
+| `AGENT2API_TRUSTED_PROXIES` | 可信反向代理 IP/CIDR 白名單（逗號分隔，如 `127.0.0.1/32,10.0.0.0/8`）。預設留空不信任轉發標頭；僅直連對端命中白名單時從 `X-Forwarded-For` 由右向左解析真實用戶端 IP |
+| `AGENT2API_GATEWAY_MAX_BODY_BYTES` | 推論請求本文上限（正整數位元組數，預設無限制）。超限時回傳 HTTP 413。 |
 | `AGENT2API_ALLOW_NO_KEY` | 設 `1` 關閉 fail-closed（未設 Key 也放行 `/v1`，僅限純內網） |
 | `AGENT2API_CAPTCHA_ENABLED` | 登入頁人機驗證元件：預設 `1` 開啟，`0` 關閉 |
+| `TZ` | 容器进程時區（預設 `Asia/Shanghai`）：報表／請求日誌按天切分、帳號預熱、積分日報、Key 用量與限速視窗、日誌保留都跟隨它。非中國區請明確設為 `UTC` 等；改動會平移這些按天邊界（升級時屬行為變更） |
 | `AGENT2API_SELF_UPDATE` | 容器內的更新入口：預設 `1` 開啟（面板可「下載並更新」）；設 `0` 關閉，只走手動升級 |
 | `AGENT2API_IMAGE_CACHE_MB` | 生成圖片的下載記憶體快取上限（MiB，預設 `128`，範圍 8~4096）。寫壞 / 越界回落預設值 |
 | `AGENT2API_IMAGE_COMPRESS_CACHE_MB` | 工作階段圖片壓縮結果的記憶體快取上限（MiB，預設 `128`，範圍 8~4096，口徑同上） |
+| `AGENT2API_AGY_MAX_POOLED_PROCS` | Antigravity `agy acp` 閒置行程池上限（預設 `4`，範圍 0~64；設為 `0` 時閒置行程用完即關） |
+| `AGENT2API_AGY_IDLE_TTL_SECS` | Antigravity `agy acp` 閒置行程逾時回收時間（秒，預設 `180`，範圍 10~3600） |
 
 軟體與外掛更新只透過 [Agent2API 官網](https://agent2api.dev/downloads) 檢查版本和下載安裝套件，不再支援自訂更新來源或 GitHub 加速來源，也不需要 GitHub 權杖。連線官網的對外代理仍可在「更新設定」中選擇。
 
@@ -283,6 +301,49 @@ print(resp.choices[0].message.content)
 
 桌面安裝包含有網頁面板資源 `ui/`。開啟「同時開放網頁管理面板」後，能連線到閘道的裝置可用瀏覽器登入管理，存取範圍與閘道相同；關閉此項只停止提供網頁介面，不影響 API 轉發與本機桌面管理。**桌面視窗使用獨立的本機工作階段，不需要額外網頁登入**；瀏覽器存取面板時需要管理員帳號登入。
 
+### 反向代理（Nginx）
+
+若透過 Nginx 開放面板或閘道，除了調大 `proxy_read_timeout` 之外，還需注意：
+
+- **面板即時推送（`/api/panel/events`）必須關閉緩衝與 gzip 壓縮**：伺服器每 15 秒發送一次心跳，並已附上 `X-Accel-Buffering: no` 與 `Cache-Control: no-cache, no-store, no-transform`，但若 Nginx 啟用了 `gzip on`（或前置 CDN / 反向代理啟用了回應緩衝與壓縮），小塊事件串流仍會被滯留在緩衝區中，導致前端逾時反覆重連。
+- **保持 `/health` 原樣轉發**：面板會定期偵測 `/health` 回傳的 JSON 狀態；若反向代理攔截、改寫或未轉發 `/health`，頂部會反覆提示「未連上伺服器」。拆連接埠部署（設定 `AGENT2API_PANEL_PORT`）時，面板連接埠同樣提供 `/health`（`3.6.3` 及更早版本未在面板連接埠掛載此路徑，需在面板反向代理中將 `location = /health` 單獨轉發至閘道連接埠）。
+- **透傳真實用戶端 IP（按需開啟）**：閘道預設只讀取直連對端 IP，絕不預設信任 `X-Forwarded-For` 等請求標頭以防偽造；經同機或內網 Nginx 反向代理時，可為閘道行程設定 `AGENT2API_TRUSTED_PROXIES`（例如同機填 `127.0.0.1/32`，容器橋接依實際代理 IP/CIDR 填寫，多層代理依白名單由右向左剝離，不單獨讀取 `X-Real-IP`）。僅將確認受控的反向代理位址加入白名單。
+
+參考設定：
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:3065;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $http_connection;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+}
+
+# 面板 SSE 即時推送：關閉緩衝與 gzip，避免心跳被滯留
+location = /api/panel/events {
+    proxy_pass http://127.0.0.1:3065;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_buffering off;
+    proxy_cache off;
+    gzip off;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+}
+```
+
+> 若 Nginx 前方還有 CDN、WAF 或多層反向代理，同樣需要為 `/api/panel/events`（以及 `/v1/` 串流介面）關閉緩衝與壓縮。
+
 ## 手機端
 
 手機端有三種形態，按需要選：
@@ -326,7 +387,7 @@ print(resp.choices[0].message.content)
 
 **APK 的已知限制**：
 
-- 不寫協定時預設走 `http://` 區域網路位址，明文。風險面是「同一區域網路內可嗅探」，閘道本身仍然要管理員登入。想消除的話給閘道配 TLS（反向代理或通道都行），在 App 裡填 `https://` 位址即可 —— 協定會原樣保留，憑證無效時探活會直接失敗。
+- 不寫協定時預設走 `http://` 區域網路位址，明文。風險面是「同一區域網路內可嗅探」，閘道本身仍然要管理員登入。想消除的話給閘道配 TLS（可用原生 HTTPS、反向代理或通道），在 App 裡填 `https://` 位址即可 —— 協定會原樣保留，憑證無效時探活會直接失敗。
 - 介面隨 APK 版本走，不隨閘道升級。閘道升級後如果新增了頁面，要裝新版 APK 才看得到；純資料變化不受影響。
 
 ### 安裝 IPA（iOS）

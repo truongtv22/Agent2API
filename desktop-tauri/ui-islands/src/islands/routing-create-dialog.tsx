@@ -1,14 +1,14 @@
 import * as React from 'react'
 import {
   Badge, Button, Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, DialogTitle, Empty,
-  InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput, Label, RadioGroup, RadioGroupItem,
+  Label, RadioGroup, RadioGroupItem, SearchInput,
   SegmentedControl, Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from '@ui'
 import { t } from '../i18n'
 import { providerOf } from './accounts-domain'
 import type { AccountRecord } from './accounts-shared'
 import { RoutingProviderMark } from './routing-canvas-controls'
-import { createRouteMembers, newRouteId, routeGroupFieldsError, routeModelKey, RoutingGroupForm, type RoutingGroupFields } from './routing-group-form'
+import { createRouteMembers, newRouteId, normalizeRouteModel, normalizedMatchers, routeGroupFieldsError, routeModelKey, RoutingGroupForm, type RoutingGroupFields } from './routing-group-form'
 import { RoutingModelPicker, RoutingModelSummaryBar } from './routing-model-picker'
 import { sortRoutingModels } from './routing-model-order'
 import { RouteIcon } from './routing-ui'
@@ -26,7 +26,7 @@ export function RoutingCreateDialog({ workspace, choices, accounts, lastUsed, re
   const [providerFilter, setProviderFilter] = React.useState('all')
   const [selectedModel, setSelectedModel] = React.useState('')
   const [selectedMembers, setSelectedMembers] = React.useState<string[]>([])
-  const [fields, setFields] = React.useState<RoutingGroupFields>({ name: '', model: '', description: '' })
+  const [fields, setFields] = React.useState<RoutingGroupFields>({ name: '', model: '', description: '', ownedBy: '', matchers: [] })
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState('')
   // 弹窗打开后保持排序快照，后台刷新不能移动正在选择的模型。
@@ -111,7 +111,10 @@ export function RoutingCreateDialog({ workspace, choices, accounts, lastUsed, re
       const message = routeGroupFieldsError(fields, reserved)
       if (message) { setError(message); return }
       if (!picked.length) { setError(t('请选择模型')); return }
-      if (!onCreateGroup({ id: newRouteId(), name: fields.name.trim(), model: fields.model.trim().toLowerCase(), description: fields.description.trim(),
+      const ownedBy = (fields.ownedBy || '').trim()
+      const matchers = normalizedMatchers(fields)
+      if (!onCreateGroup({ id: newRouteId(), name: fields.name.trim(), model: normalizeRouteModel(fields.model), description: fields.description.trim(),
+        ...(ownedBy ? { ownedBy } : {}), ...(matchers.length ? { matchers } : {}),
         strategy: 'order', sticky: 'auto', members: createRouteMembers(picked, accounts) })) {
         setError(t('路由数据正在更新，请稍后重试')); return
       }
@@ -141,16 +144,13 @@ export function RoutingCreateDialog({ workspace, choices, accounts, lastUsed, re
       {type === 'model' ? <>
         <div className='routing-standalone-tools'>
           <div className='min-w-0 flex-1'>
-            <InputGroup>
-              <InputGroupInput value={search} disabled={locked} placeholder={t('搜索可添加的模型名称或提供商…')} aria-label={t('搜索模型')}
-                onChange={event => setSearch(event.currentTarget.value)} />
-              <InputGroupAddon align='inline-start'><RouteIcon name='search' size={13} /></InputGroupAddon>
-              {search ? <InputGroupAddon align='inline-end'>
-                <InputGroupButton size='icon-xs' aria-label={t('清空搜索')} disabled={locked} onClick={() => setSearch('')}>
-                  <RouteIcon name='x' size={12} />
-                </InputGroupButton>
-              </InputGroupAddon> : null}
-            </InputGroup>
+            <SearchInput
+              value={search}
+              disabled={locked}
+              placeholder={t('搜索可添加的模型名称或提供商…')}
+              aria-label={t('搜索模型')}
+              onValueChange={setSearch}
+            />
           </div>
           {standaloneProviders.length > 1 ? <Select value={providerFilter} disabled={locked} onValueChange={value => setProviderFilter(value || 'all')}>
             <SelectTrigger className='routing-standalone-provider-select' aria-label={t('按提供商筛选')}>

@@ -164,13 +164,17 @@ impl PreparationRef {
     pub(crate) fn freeze(&self) -> Result<(), ReplayError> {
         let mut state = self.request.lock()?;
         // 必须先核对代次，不能因为 blocked 已为 true 就放行被撤销的旧引用。
-        if state.active_generation != Some(self.generation) || state.permanent_block {
+        if state.active_generation != Some(self.generation) {
             return Err(ReplayError::Revoked);
         }
         if state.frozen_generation == Some(self.generation) {
-            // 同一代次里重复冻结会锁死重放保护（但同代消费票重检不该用 freeze 重复触发）。
+            // 同一活跃代次在首次冻结并锁死重放后，仍需继续完成多阶段提交（如 CatPaw 的
+            // Round → Running → Turn）；同代幂等放行必须先于 permanent_block 检查。
             state.blocked = true;
             return Ok(());
+        }
+        if state.permanent_block {
+            return Err(ReplayError::Revoked);
         }
         state.blocked = true;
         state.frozen_generation = Some(self.generation);
@@ -191,6 +195,18 @@ impl PreparationRef {
         }
     }
 
+    /// 仅供宿主 HTTP 层调用：在同一次对话调用内获准发起下一次受限重发前，
+    /// 撤销上一轮的「安全拒收」确认标记，避免重发在准备/发送中途失败时仍沿用旧确认放行外层重放。
+    pub(crate) fn revoke_unsubmitted_http_rejection(&self) {
+        if let Ok(mut state) = self.request.lock() {
+            if state.active_generation == Some(self.generation)
+                && state.rejection_verified_generation == Some(self.generation)
+            {
+                state.rejection_verified_generation = None;
+            }
+        }
+    }
+
     /// 永久锁死当前请求的重放资格（收到 2xx、流已开始、或发生结果未确认的网络异常）。
     pub(crate) fn lock_permanent_replay_block(&self) {
         if let Ok(mut state) = self.request.lock() {
@@ -198,5 +214,53 @@ impl PreparationRef {
             state.permanent_block = true;
             state.rejection_verified_generation = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_active_generation_can_re_freeze_after_permanent_block() {
+        let guard = Arc::new(ReplayGuard::new());
+        let lease = guard.open_call().expect("首次开启调用应成功");
+        let prep = lease.preparation();
+
+        assert_eq!(prep.freeze(), Ok(()));
+        prep.lock_permanent_replay_block();
+        // 同一活跃代次的后续阶段提交仍须放行
+        assert_eq!(prep.freeze(), Ok(()));
+
+        // 租约结束后，旧引用被撤销且不允许再开启新调用
+        lease.close();
+        assert_eq!(prep.freeze(), Err(ReplayError::Revoked));
+        assert_eq!(guard.open_call().err(), Some(ReplayError::Blocked));
+    }
+
+    #[test]
+    fn unfrozen_active_generation_is_still_rejected_under_permanent_block() {
+        let guard = Arc::new(ReplayGuard::new());
+        let lease = guard.open_call().expect("首次开启调用应成功");
+        let prep = lease.preparation();
+
+        prep.lock_permanent_replay_block();
+        assert_eq!(prep.freeze(), Err(ReplayError::Revoked));
+        lease.close();
+    }
+
+    #[test]
+    fn revoking_unsubmitted_rejection_locks_outer_replay_until_reconfirmed() {
+        let guard = Arc::new(ReplayGuard::new());
+        let lease = guard.open_call().expect("首次开启调用应成功");
+        let prep = lease.preparation();
+
+        assert_eq!(prep.freeze(), Ok(()));
+        prep.confirm_unsubmitted_http_rejection();
+        // 同一次调用准备发起受限重发时先撤回旧确认；若后续中途失败未再确认，外层必须保持锁死
+        prep.revoke_unsubmitted_http_rejection();
+        lease.close();
+        assert!(guard.blocked());
+        assert_eq!(guard.open_call().err(), Some(ReplayError::Blocked));
     }
 }

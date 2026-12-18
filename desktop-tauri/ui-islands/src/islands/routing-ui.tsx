@@ -15,9 +15,11 @@ export function RouteIcon({ name, size = 16 }: { name: string; size?: number }) 
     search: 'M21 21l-5-5M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0',
     check: 'M5 12l4 4L19 6',
     x: 'M18 6 6 18M6 6l12 12',
+    trash: 'M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v6M14 11v6',
     layers: 'm12 3 9 4.5-9 4.5-9-4.5L12 3ZM3 12l9 4.5 9-4.5M3 16.5l9 4.5 9-4.5',
     filter: 'M4 6h16M7 12h10M10 18h4',
     chevronUp: 'm18 15-6-6-6 6',
+    chevronDown: 'm6 9 6 6 6-6',
     chevronLeft: 'm15 5-7 7 7 7',
     chevronRight: 'm9 5 7 7-7 7',
   }
@@ -32,12 +34,13 @@ export function IconButton({ name, title, className, ...props }: {
 }
 export function RouteStateBadge({ state, children }: { state: string; children?: React.ReactNode }) {
   const label = state === 'usable' ? t('可用') : state === 'cooldown' ? t('冷却中')
-    : state === 'concurrency' ? t('并发已满') : state === 'disabled' ? t('已禁用')
-      : state === 'no-credentials' ? t('无凭证') : state === 'limiter' ? t('限制器跳过')
-        : state === 'excluded' ? t('未参与') : state === 'tried' ? t('已尝试') : state === 'enabled' ? t('已启用') : state === 'missing' ? t('账号已移除') : t('未就绪')
+    : state === 'concurrency' ? t('并发已满') : state === 'rate-limit' ? t('速率已满')
+      : state === 'disabled' ? t('已禁用')
+        : state === 'no-credentials' ? t('无凭证') : state === 'limiter' ? t('限制器跳过')
+          : state === 'excluded' ? t('未参与') : state === 'tried' ? t('已尝试') : state === 'enabled' ? t('已启用') : state === 'missing' ? t('账号已移除') : t('未就绪')
   return <Badge shape='tag' variant={state === 'usable' ? 'success'
     : state === 'no-credentials' ? 'destructive'
-      : state === 'cooldown' || state === 'concurrency' || state === 'limiter' ? 'warning' : 'secondary'}>
+      : state === 'cooldown' || state === 'concurrency' || state === 'rate-limit' || state === 'limiter' ? 'warning' : 'secondary'}>
     {children || label}
   </Badge>
 }

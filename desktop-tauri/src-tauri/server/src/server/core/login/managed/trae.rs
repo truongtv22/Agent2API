@@ -178,8 +178,8 @@ pub(super) async fn prepare(
     if profile.callback != managed_policy::CallbackKind::TraeCode
         || profile.host != "127.0.0.1"
         || profile.path != "/authorize"
-        || profile.ports != &[0u16][..]
-        || profile.origins != &[managed_policy::TRAE_AUTHORIZATION_ORIGIN][..]
+        || profile.ports.as_slice() != [0u16]
+        || profile.origins.as_slice() != [managed_policy::TRAE_AUTHORIZATION_ORIGIN]
     {
         return Err(invalid());
     }
@@ -276,7 +276,7 @@ pub(super) async fn prepare(
         state.leases.insert(
             id,
             Lease {
-                profile: managed_policy::TRAE_PROFILE,
+                profile: managed_policy::TRAE_PROFILE.to_string(),
                 expected: call.expected().to_string(),
                 uri,
                 step: None,
@@ -284,6 +284,7 @@ pub(super) async fn prepare(
                 authorization_url: None,
                 passport: None,
                 kiro: None,
+                generic: None,
                 consumed: false,
                 queued: false,
                 cancel: call.session.cancel.child_token(),
@@ -426,33 +427,31 @@ fn queue_from(
 
 pub(super) fn manual_callback(task: &super::LoginTaskHandle, interaction: &str, raw: &str) -> Result<QueuedCallback, GatewayError> {
     let session = super::session(task)?;
+    if session.local_source.as_ref().is_none_or(|source| !source.is_current()) {
+        return Err(super::unavailable_because("trae.manual_source_revoked", "原面板会话已失效或过期"));
+    }
     let (receiver, callback) = {
-        let state = session.state.lock().map_err(|_| unavailable())?;
-        if state.step.as_ref().is_none_or(|step| step.id != interaction || step.status != "ready")
-            || session.local_source.as_ref().is_none_or(|source| !source.is_current()) { return Err(unavailable()); }
-        let context = state.trae.context.as_ref().ok_or_else(unavailable)?;
+        let state = session.state.lock().map_err(|_| super::unavailable_because("trae.manual_state_poisoned", "托管会话状态锁异常"))?;
+        if state.step.as_ref().is_none_or(|step| step.id != interaction || step.status != "ready") {
+            return Err(super::unavailable_because("trae.manual_step_not_ready", "当前登录步骤已变化或未就绪"));
+        }
+        let context = state.trae.context.as_ref().ok_or_else(|| super::unavailable_because("trae.manual_context_missing", "Trae 托管登录上下文尚未就绪"))?;
         (context.receiver.clone(), context.protocol.callback.clone())
     };
-    if raw.is_empty()
-        || raw.len() > 32 * 1024
-        || raw.chars().any(|ch| ch.is_control() || ch.is_whitespace())
-    {
-        return Err(invalid());
-    }
-    let url = url::Url::parse(raw).map_err(|_| invalid())?;
-    if url.fragment().is_some() || !url.username().is_empty() || url.password().is_some()
-        || raw.split_once('?').map(|(base, _)| base) != Some(callback.as_str()) { return Err(invalid()); }
-    let input = callback::parse(url.query().ok_or_else(invalid)?)?;
+    let input = callback::parse_manual_url(raw, &callback)?;
     queue_from(&session, &receiver, input, CallbackSource::Authenticated)
 }
 
 pub(super) fn claim(call: &Call, queued: QueuedCallback) -> Result<AuthCodeReceipt, GatewayError> {
     call.validate(call.provider())?;
-    let owner = queued.receiver.upgrade().ok_or_else(unavailable)?;
-    let mut state = call.session.state.lock().map_err(|_| unavailable())?;
+    if matches!(queued.source, CallbackSource::Authenticated)
+        && call.session.local_source.as_ref().is_none_or(|source| !source.is_current())
+    {
+        return Err(super::unavailable_because("trae.claim_source_revoked", "原面板会话已失效或过期"));
+    }
+    let owner = queued.receiver.upgrade().ok_or_else(|| super::unavailable_because("trae.claim_receiver_dropped", "本地回调监听器已关闭"))?;
+    let mut state = call.session.state.lock().map_err(|_| super::unavailable_because("trae.claim_state_poisoned", "托管会话状态锁异常"))?;
     if !call.session.valid()
-        || matches!(queued.source, CallbackSource::Authenticated)
-            && call.session.local_source.as_ref().is_none_or(|source| !source.is_current())
         || !applies(call.provider(), call.method_index())
         || !call.is_callback()
         || state.active.as_deref() != Some(call.id())
@@ -660,10 +659,26 @@ pub(super) fn stopped_error() -> GatewayError {
     .with_code("trae_oauth_code_exchange_stopped")
 }
 
+pub(super) fn stopped_error_with_detail(detail: &str) -> GatewayError {
+    GatewayError::with_status(
+        502,
+        format!("Trae 本轮授权码兑换失败（{detail}），已停止；未保存账号，也不会重兑或改道"),
+    )
+    .with_code("trae_oauth_code_exchange_stopped")
+}
+
 pub(super) fn identity_error() -> GatewayError {
     GatewayError::with_status(
         502,
         "Trae 本轮真实账号身份缺失、冲突或来源已变化，未保存账号；不补回调身份或unknown",
+    )
+    .with_code("trae_oauth_identity_unconfirmed")
+}
+
+pub(super) fn identity_error_with_detail(detail: &str) -> GatewayError {
+    GatewayError::with_status(
+        502,
+        format!("Trae 本轮真实账号身份校验失败（{detail}），未保存账号；不补回调身份或unknown"),
     )
     .with_code("trae_oauth_identity_unconfirmed")
 }

@@ -58,7 +58,7 @@ pub fn preserve_selection(def: &ClientDef, value: &mut Value, old: &Profile) -> 
 
 pub fn remove_models(def: &ClientDef, plan: &mut Plan, old: &Profile, wanted: &HashSet<&str>) -> Result<(), String> {
     let removed = old.models.iter().map(|model| model.id.as_str()).filter(|id| !wanted.contains(id)).collect::<HashSet<_>>();
-    if removed.is_empty() || matches!(def.id, "dsh" | "codex" | "claude-code") { return Ok(()); }
+    if removed.is_empty() || matches!(def.id, "dsh" | "codex" | "claude-code" | "claude-desktop" | "hermes") { return Ok(()); }
     let id = old.native.source_id.as_str();
     for change in &mut plan.changes {
         let original = files::text(change.after.as_deref())?;
@@ -111,6 +111,14 @@ pub fn remove_models(def: &ClientDef, plan: &mut Plan, old: &Profile, wanted: &H
                 if change.path.file_name().is_some_and(|file| file == "models.json") {
                     for model in &removed { remove(&mut value, &["providers", id, "models", model]); }
                 }
+            }
+            "vscode-copilot" => {
+                let target = if plan.profile.native.source_id.is_empty() {
+                    id
+                } else {
+                    plan.profile.native.source_id.as_str()
+                };
+                super::vscode::remove_models(&mut value, target, &removed);
             }
             _ => {}
         }

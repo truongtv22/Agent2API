@@ -41,6 +41,7 @@ import { limiterHit, limiterStatesOf } from './accounts-limiter-model'
 import { accountReloginText } from './accounts-authorization'
 import { upstreamCooldownOf, upstreamSuspendedReasonOf } from '../../../ui-shared/account-upstream-state'
 import { accountSortBalanceOf, balanceSortStateOf, comparableBalance, creditExpiryReadingOf, hasCreditExpiryReading } from '../../../ui-shared/account-sorting'
+import { usageHeadlineAmountOf } from '../../../ui-shared/usage-readings'
 export { hasCreditExpiryReading }
 
 // 能力表与插件申报的读取在 accounts-features.ts（那边的模块头说明了查询顺序）。
@@ -410,17 +411,9 @@ export function balanceBlockedOf(
     rule.type === 'balance' && rule.action === 'skip' && rule.enabled !== false && rule.threshold > 0)
   if (!rules.length) return false
   if (!entry || typeof entry !== 'object') return false
-  const data = entry as Record<string, unknown>
-  if (data.unlimited) return false
-  // 数字口径与余额列同源：workbuddy 既有形状 totalLeft，其余 available。
-  // **null/undefined 必须显式拦下**：`Number(null)` 是 0（不是 NaN），照直转会把
-  // 「没有积分类读数」（CodeArts 免费版账号的统计里没有积分类计量表、available
-  // 为 null，额度全在福利 token 池）判成「余额为 0」—— 徽章亮起来、用户去查一个
-  // 不存在的问题，而它恰恰违反了上面「拿不出证据就不亮徽章」的口径。
-  const raw = data.totalLeft ?? data.available
-  if (raw === null || raw === undefined || raw === '') return false
-  const remaining = Number(raw)
-  return Number.isFinite(remaining) && rules.some(rule => remaining < rule.threshold)
+  const headline = usageHeadlineAmountOf(entry)
+  if (!headline || headline.unlimited || headline.value === null) return false
+  return rules.some(rule => headline.value! < rule.threshold)
 }
 
 /**
@@ -840,7 +833,7 @@ export function welfareTodoTitle(state: WelfareState): string {
    其余那几家；账号多了之后，把别家整体请出视野正是筛选该干的事。
    `q` 是搜索框（账号名 / 备注 / 邮箱 / 标识），与另外三维共用同一条可见性口径。 */
 
-export type AccountFilter = { provider: string; enabled: string; limit: string; q: string }
+export type AccountFilter = { group: string; provider: string; enabled: string; limit: string; q: string }
 
 /** 余额读数的查找口（账号 → `usageEntryOf` 的结果）；不传视作「都没有读数」 */
 export type UsageLookup = (account: AccountRecord) => UsageEntry | undefined
@@ -889,10 +882,22 @@ export function matchQuery(account: AccountRecord, filter: AccountFilter): boole
   return haystack.some(value => String(value || '').toLowerCase().includes(q))
 }
 
-/** 提供商维度：'all' 不限；其余按 provider id 精确相等（与 `providerOf` 同一口径 ——
- *  字段缺失的老记录归默认家，不会因为筛选而漏掉） */
-export function matchProvider(account: AccountRecord, filter: AccountFilter): boolean {
-  return filter.provider === 'all' || providerOf(account) === filter.provider
+/** 提供商与自定义分组维度：'all' 不限；group 支持按分组 id 或 '__ungrouped__' 过滤 */
+export function matchProvider(
+  account: AccountRecord,
+  filter: AccountFilter,
+  providerGroupOf?: (provider: string) => string,
+): boolean {
+  const provider = providerOf(account)
+  if (filter.group && filter.group !== 'all' && providerGroupOf) {
+    const groupId = providerGroupOf(provider)
+    if (filter.group === '__ungrouped__') {
+      if (groupId !== '') return false
+    } else if (groupId !== filter.group) {
+      return false
+    }
+  }
+  return filter.provider === 'all' || provider === filter.provider
 }
 
 export function matchEnabled(account: AccountRecord, filter: AccountFilter): boolean {
@@ -913,34 +918,36 @@ export function matchLimit(
   return filter.limit === 'limited' ? limited : !limited
 }
 
-/** 单条账号是否通过当前筛选（四个维度的合取）。`visibleAccounts` 就是它在列表上的 filter */
+/** 单条账号是否通过当前筛选（各维度的合取）。`visibleAccounts` 就是它在列表上的 filter */
 export function matchesFilter(
   account: AccountRecord,
   filter: AccountFilter,
   usageOf?: UsageLookup,
   tokenUsageOf?: TokenUsageLookup,
+  providerGroupOf?: (provider: string) => string,
 ): boolean {
-  return matchProvider(account, filter)
+  return matchProvider(account, filter, providerGroupOf)
     && matchEnabled(account, filter)
     && matchLimit(account, filter, usageOf, tokenUsageOf)
     && matchQuery(account, filter)
 }
 
-/** 当前筛选条件下的可见账号（四个维度同时生效） */
+/** 当前筛选条件下的可见账号（各维度同时生效） */
 export function visibleAccounts(
   all: AccountRecord[] | null | undefined,
   filter: AccountFilter,
   usageOf?: UsageLookup,
   tokenUsageOf?: TokenUsageLookup,
+  providerGroupOf?: (provider: string) => string,
 ): AccountRecord[] {
-  return (all || []).filter(account => matchesFilter(account, filter, usageOf, tokenUsageOf))
+  return (all || []).filter(account => matchesFilter(account, filter, usageOf, tokenUsageOf, providerGroupOf))
 }
 
 /**
  * 分段计数：状态与限额按「两级筛选」各管一段 ——
- *   · 状态段的数字 = 全量（提供商 + 搜索取景后），不受限额档位影响：状态是
+ *   · 状态段的数字 = 全量（分组 + 提供商 + 搜索取景后），不受限额档位影响：状态是
  *     一级筛选，它要回答「现在一共有多少账号」，数字必须恒定；
- *   · 限额段的数字 = 状态收窄后的范围（提供商 + 搜索 + 状态档），再按
+ *   · 限额段的数字 = 状态收窄后的范围（分组 + 提供商 + 搜索 + 状态档），再按
  *     正常 / 已限流分档：限额是二级筛选，它数的是「这一级里还有多少」。
  * 徽标与点进去看到的行数仍然一致（状态段在限额=全部时所见即徽标；限额段
  * 在当前状态档下所见即徽标），而「全部」恒等于家底总数，切限额不再让状态
@@ -951,10 +958,11 @@ export function filterCounts(
   filter: AccountFilter,
   usageOf?: UsageLookup,
   tokenUsageOf?: TokenUsageLookup,
+  providerGroupOf?: (provider: string) => string,
 ): Record<string, number> {
   const list = all || []
   const scope = (except: 'enabled' | 'limit') => list.filter(account =>
-    matchProvider(account, filter)
+    matchProvider(account, filter, providerGroupOf)
     && (except === 'enabled' || matchEnabled(account, filter))
     && matchQuery(account, filter))
 
@@ -1225,7 +1233,7 @@ export function editionSuffix(account: AccountRecord | null | undefined): string
 }
 
 /** 健康标签（结构化；原来由 accountTags 直接拼 HTML，现在交给 React 渲染成 Badge） */
-export type AccountTag = { text: string; kind: 'plain' | 'bad'; title: string }
+export type AccountTag = { text: string; kind: 'plain' | 'bad' | 'warn'; title: string }
 
 /**
  * 状态标签集合：这一区只表达**健康状态**。
@@ -1237,12 +1245,25 @@ export type AccountTag = { text: string; kind: 'plain' | 'bad'; title: string }
  */
 export function accountTags(account: AccountRecord): AccountTag[] {
   const suspendedReason = upstreamSuspendedReasonOf(account)
+  const breakerUntil = Number(account.breakerUntil) || 0
+  const breakerRemaining = breakerUntil > Date.now()
+    ? Math.max(1, Math.ceil((breakerUntil - Date.now()) / 1000))
+    : 0
   return [
     suspendedReason
       ? {
         text: t('上游限制 · 已禁用'),
         kind: 'bad' as const,
         title: suspendedReason,
+      }
+      : null,
+    breakerRemaining > 0
+      ? {
+        text: t('熔断中 · 剩余 {seconds} 秒', { seconds: breakerRemaining }),
+        kind: 'warn' as const,
+        title: Number(account.breakerFailures) > 0
+          ? t('连续失败 {count} 次触发熔断，路由正在跳过该账号。到期后自动试探恢复，模型测试通过也会立即解除。', { count: Number(account.breakerFailures) })
+          : t('连续失败触发熔断，路由正在跳过该账号。到期后自动试探恢复，模型测试通过也会立即解除。'),
       }
       : null,
     account.needsRelogin

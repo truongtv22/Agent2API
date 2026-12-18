@@ -19,7 +19,14 @@ impl Transition {
     pub fn commit(self, leases: &mut Registry, state: &mut Transient, context: &Context) {
         match self.change {
             Change::None => {}
-            Change::Publish(id, meta) => { if let Some(entry) = leases.entries.get_mut(&id) { entry.meta = Some(meta); } }
+            Change::Publish(id, meta) => {
+                if let Some(entry) = leases.entries.get_mut(&id) {
+                    entry.meta = Some(meta);
+                }
+                crate::server::core::panel_events::notify(
+                    crate::server::core::panel_events::Change::ClaimVerification,
+                );
+            }
             Change::Assign(id, client) => { if let Some(entry) = leases.entries.get_mut(&id) { entry.client = Some(client); } }
             Change::Submit(id, terminal) => {
                 if terminal { leases.remove(&id, state); }
@@ -67,10 +74,13 @@ fn meta(entry: &Entry, id: &str, request: &Value) -> Result<Value, proto::WireEr
     }
     if request["planName"].as_str().is_none_or(|name| name.len() > 512 || name.chars().any(char::is_control)) { return Err(denied()); }
     let config = &request["config"];
-    if config.as_object().is_none_or(|fields| fields.len() != 9 || fields.keys().any(|key|
-        !["enabled", "engine", "provider", "accountId", "configId", "prefix", "sceneId", "region", "skipModelRequest"].contains(&key.as_str())))
+    let has_protocol = config.get("protocol").is_some();
+    let expected_len = if has_protocol { 10 } else { 9 };
+    if config.as_object().is_none_or(|fields| fields.len() != expected_len || fields.keys().any(|key|
+        !["enabled", "engine", "provider", "accountId", "configId", "prefix", "sceneId", "region", "skipModelRequest", "protocol"].contains(&key.as_str())))
         || config["enabled"] != true || config["engine"] != "aliyun" || config["provider"] != entry.binding.provider
-        || config["accountId"] != entry.binding.account || config["configId"] != entry.config || !config["skipModelRequest"].is_boolean() {
+        || config["accountId"] != entry.binding.account || config["configId"] != entry.config || !config["skipModelRequest"].is_boolean()
+        || has_protocol && !matches!(config["protocol"].as_str(), Some("v2" | "v3")) {
         return Err(denied());
     }
     for key in ["prefix", "sceneId", "region"] { text(config, key, 256)?; }

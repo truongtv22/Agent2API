@@ -65,19 +65,49 @@ pub struct ImageRequestPlan {
     pub response: ImageResponseKind,
 }
 
-pub fn model_is_image(model: &Value) -> bool {
+fn explicit_image_generation(model: &Value) -> Option<bool> {
     model
-        .get("kind")
-        .or_else(|| model.get("type"))
-        .and_then(Value::as_str)
-        .is_some_and(|kind| kind.eq_ignore_ascii_case("image"))
+        .get(crate::server::core::capability::KEY_SUPPORTS_IMAGE_GENERATION)
+        .or_else(|| model.get("supports_image_generation"))
+        .and_then(Value::as_bool)
+}
+
+fn explicit_image_editing(model: &Value) -> Option<bool> {
+    model
+        .get(crate::server::core::capability::KEY_SUPPORTS_IMAGE_EDITING)
+        .or_else(|| model.get("supports_image_editing"))
+        .and_then(Value::as_bool)
+}
+
+pub fn model_is_image(model: &Value) -> bool {
+    explicit_image_generation(model) == Some(true)
+        || explicit_image_editing(model) == Some(true)
+        || model
+            .get("kind")
+            .or_else(|| model.get("type"))
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("image"))
         || model
             .get("output_modalities")
             .and_then(Value::as_array)
             .is_some_and(|items| items.iter().any(|item| item.as_str() == Some("image")))
+        || model
+            .get("protocol")
+            .and_then(Value::as_str)
+            .is_some_and(|protocol| {
+                protocol.eq_ignore_ascii_case(crate::server::core::custom_providers::PROTOCOL_IMAGES)
+            })
 }
 
 pub fn provider_model_is_image(provider: &str, requested: &str) -> bool {
+    if crate::server::core::custom_providers::is_custom_provider_id(provider) {
+        return crate::server::core::custom_providers::effective_protocol_for(
+            provider,
+            Some(requested),
+        )
+        .as_deref()
+            == Some(crate::server::core::custom_providers::PROTOCOL_IMAGES);
+    }
     let wire = super::catalog::wire_target_for_provider(requested, provider, None);
     super::catalog::manifest_for_provider(provider)
         .iter()
@@ -89,17 +119,21 @@ pub fn operation_providers(model: &str, operation: ImageOperation) -> Vec<String
     super::catalog::forwarding_providers(model)
         .into_iter()
         .filter(|provider| {
-            super::adapter::adapter_by_id(provider).is_some_and(|adapter| match operation {
+            if crate::server::core::custom_providers::is_custom_provider_id(provider) {
+                return provider_model_is_image(provider, model);
+            }
+            if !super::adapter::adapter_by_id(provider).is_some_and(|adapter| match operation {
                 ImageOperation::Generate => adapter.supports_image_generation(),
                 ImageOperation::Edit => adapter.supports_image_editing(),
-            })
-        })
-        .filter(|provider| {
+            }) {
+                return false;
+            }
             let wire = super::catalog::wire_target_for_provider(model, provider, None);
-            super::catalog::manifest_for_provider(provider).iter()
+            super::catalog::manifest_for_provider(provider)
+                .iter()
                 .find(|item| super::super::models::model_id(item).eq_ignore_ascii_case(&wire.model))
                 .is_some_and(|item| match operation {
-                    ImageOperation::Generate => model_is_image(item) && item.get("supports_image_generation").and_then(Value::as_bool) != Some(false),
+                    ImageOperation::Generate => provider_model_supports_generation(provider, item),
                     ImageOperation::Edit => provider_model_supports_editing(provider, item),
                 })
         })
@@ -107,13 +141,56 @@ pub fn operation_providers(model: &str, operation: ImageOperation) -> Vec<String
 }
 
 pub fn provider_model_supports_generation(provider: &str, model: &Value) -> bool {
-    model_is_image(model) && model.get("supports_image_generation").and_then(Value::as_bool) != Some(false)
-        && super::adapter::adapter_by_id(provider).is_some_and(|adapter| adapter.supports_image_generation())
+    if explicit_image_generation(model) == Some(false) || !model_is_image(model) {
+        return false;
+    }
+    if crate::server::core::custom_providers::is_custom_provider_id(provider) {
+        return true;
+    }
+    super::adapter::adapter_by_id(provider)
+        .is_some_and(|adapter| adapter.supports_image_generation())
 }
 
 pub fn provider_model_supports_editing(provider: &str, model: &Value) -> bool {
-    model_is_image(model)
-        && super::adapter::adapter_by_id(provider)
-            .is_some_and(|adapter| adapter.supports_image_editing())
-        && model.get("supports_image_editing").and_then(Value::as_bool) != Some(false)
+    if explicit_image_editing(model) == Some(false) || !model_is_image(model) {
+        return false;
+    }
+    if crate::server::core::custom_providers::is_custom_provider_id(provider) {
+        return true;
+    }
+    super::adapter::adapter_by_id(provider)
+        .is_some_and(|adapter| adapter.supports_image_editing())
+}
+
+pub fn provider_model_supports_operation(
+    provider: &str,
+    requested: &str,
+    operation: ImageOperation,
+) -> bool {
+    if crate::server::core::custom_providers::is_custom_provider_id(provider) {
+        return provider_model_is_image(provider, requested);
+    }
+    let wire = super::catalog::wire_target_for_provider(requested, provider, None);
+    super::catalog::manifest_for_provider(provider)
+        .iter()
+        .find(|item| super::super::models::model_id(item).eq_ignore_ascii_case(&wire.model))
+        .is_some_and(|item| match operation {
+            ImageOperation::Generate => provider_model_supports_generation(provider, item),
+            ImageOperation::Edit => provider_model_supports_editing(provider, item),
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn model_is_image_recognizes_kind_modalities_and_images_protocol() {
+        assert!(model_is_image(&json!({ "kind": "image" })));
+        assert!(model_is_image(&json!({ "output_modalities": ["image"] })));
+        assert!(model_is_image(&json!({ "protocol": "images" })));
+        assert!(!model_is_image(&json!({ "protocol": "chat_completions" })));
+        assert!(!model_is_image(&json!({ "kind": "chat" })));
+    }
 }

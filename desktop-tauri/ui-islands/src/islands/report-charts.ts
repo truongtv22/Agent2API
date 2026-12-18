@@ -19,11 +19,13 @@ export type StatsDay = StatsUsage & {
 }
 export type StatsHour = StatsUsage & {
   hour?: string; rate?: number; hitTokens?: number; inputTokens?: number
+  tokensPerSec?: number | null; speedDecodeTokens?: number; speedDecodeMs?: number; speedSamples?: number
   models?: StatsSlice[]
 }
 /** 排行 / 环形图共用的一条：模型维度用 model 当身份，提供商与账号维度用 id */
 export type StatsGroup = {
   id?: string; label?: string; model?: string
+  provider?: string; providerLabel?: string
   requests?: number; success?: number; failures?: number; totalTokens?: number; tokens?: number
   successRate?: number | null; promptTokens?: number | null; completionTokens?: number | null
   cacheReadTokens?: number | null; cacheRate?: number | null; lastUsedAt?: number | null
@@ -37,6 +39,32 @@ export type StatsOverview = StatsUsage & {
   topModel?: { model?: string; tokens?: number; percentage?: number } | null
 }
 export type CacheRateWindow = { inputTokens?: number; hitTokens?: number; rate?: number }
+export type HeatmapRangeBucket = {
+  i: number
+  requests?: number
+  tokens?: number
+  costUsd?: number
+}
+export type HeatmapRangeData = {
+  startMs: number
+  endMs: number
+  slots: number
+  buckets: HeatmapRangeBucket[]
+}
+export type HeatmapWeek = {
+  year: number
+  week: number
+  requests?: number
+  tokens?: number
+  costUsd?: number
+}
+export type HeatmapMonth = {
+  year: number
+  month: number
+  requests?: number
+  tokens?: number
+  costUsd?: number
+}
 export type StatsSummary = {
   range?: string; startDate?: string; endDate?: string
   origin?: string; hasLocalDirect?: boolean
@@ -47,10 +75,14 @@ export type StatsSummary = {
   accounts?: StatsGroup[]
   models?: StatsGroup[]
   clients?: StatsGroup[]
+  clientIps?: StatsGroup[]
   apiKeys?: StatsGroup[]
   apiKeyDetail?: { filterValue?: string; label?: string; requests?: number; totalTokens?: number; costUsd?: number; unpricedRequests?: number; detailsComplete?: boolean; clients?: StatsGroup[]; models?: StatsGroup[] } | null
   clientDetail?: { id?: string; label?: string; requests?: number; totalTokens?: number; costUsd?: number; unpricedRequests?: number; apiKeysComplete?: boolean; modelsComplete?: boolean; apiKeys?: StatsGroup[]; models?: StatsGroup[] } | null
   heatmap?: StatsDay[]
+  heatmapRange?: HeatmapRangeData | null
+  heatmapWeeks?: HeatmapWeek[]
+  heatmapMonths?: HeatmapMonth[]
   cacheRates?: Record<string, CacheRateWindow>
   cacheTrend24h?: StatsHour[]
   dailyTrend?: StatsDay[]
@@ -125,6 +157,14 @@ export function axisText(value: number, max: number): string {
 /** 后端 rate 是比值而非百分数，且合法地可能超过 1。 */
 export function formatPercent(rate: unknown): string {
   return `${((Number(rate) || 0) * 100).toFixed(1)}%`
+}
+
+/** 流式输出速度（口径与请求日志 `request-speed.ts` 一致：≥ 100 取整，其余保留 1 位小数）。 */
+export function formatSpeedRate(rate: unknown): string {
+  const numeric = Number(rate)
+  if (!Number.isFinite(numeric) || numeric <= 0) return '—'
+  const text = numeric >= 100 ? String(Math.round(numeric)) : numeric.toFixed(1)
+  return `${text} tok/s`
 }
 
 export function round1(value: number): number {
@@ -205,6 +245,7 @@ export function overviewCells(overview: StatsOverview | undefined, range: string
 
 export type RankRowView = {
   key: string; id: string; name: string
+  provider?: string; providerLabel?: string
   full: string; tip: string
   tokensText: string; percentText: string; barWidth: string
   costUsd: number; unpricedRequests: number
@@ -219,6 +260,8 @@ export function rankRows(list: StatsGroup[] | undefined): RankRowView[] | null {
     .map(item => ({
       id: String(item?.id ?? '').trim(),
       label: String(item?.label ?? '').trim(),
+      provider: String(item?.provider ?? '').trim(),
+      providerLabel: String(item?.providerLabel ?? '').trim(),
       tokens: Number(item?.totalTokens ?? item?.tokens) || 0,
       costUsd: Number(item?.costUsd) || 0,
       unpricedRequests: Number(item?.unpricedRequests) || 0,
@@ -245,6 +288,8 @@ export function rankRows(list: StatsGroup[] | undefined): RankRowView[] | null {
       key: `${index}-${item.id || name}`,
       id: item.id,
       name,
+      provider: item.provider || undefined,
+      providerLabel: item.providerLabel || undefined,
       full,
       tip,
       tokensText: text,

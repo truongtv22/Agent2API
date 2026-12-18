@@ -101,13 +101,15 @@ cd agent2api-server-linux-amd64      # ou o nome do diretório extraído
 sudo bash install.sh
 ```
 
-O script cria a conta de sistema `agent2api` (sem login), instala o programa em `/opt/agent2api`, coloca os dados em `/var/lib/agent2api`, escreve a configuração em `/etc/agent2api/agent2api.env` e instala a unidade systemd com `enable + start`.
+Por padrão, o script executa o serviço com a sua **conta de login atual** (não cria uma conta sem login separada; usa automaticamente o usuário do `sudo`, ou `root` se executado diretamente como root; também é possível indicar outro usuário existente com `sudo bash install.sh --user <usuario>`). Ele instala o programa em `/opt/agent2api`, coloca os dados em `/var/lib/agent2api`, escreve a configuração em `/etc/agent2api/agent2api.env` e instala a unidade systemd com `enable + start`.
+
+A permissão de escrita fica restrita ao diretório de dados e ao diretório home desse usuário (o diretório do programa, os caminhos do sistema e os diretórios de outros usuários permanecem somente leitura). Assim, **troca remota de conta de cliente, configuração remota de clientes, instalação de MCP/Skill e coleta direta de uso** funcionam imediatamente. Se precisar de isolamento total, use Docker.
 
 ```bash
-# Atualizar (mantém dados e configuração; o binário antigo vira .bak)
+# Atualizar (mantém dados e configuração; binário antigo vira .bak; instalações isoladas antigas migram automaticamente para sua conta de login)
 sudo bash install.sh --upgrade
 
-# Desinstalar (mantém os dados); com --purge apaga dados e configuração juntos
+# Desinstalar (mantém os dados); com --purge apaga dados e configuração (nunca remove contas pessoais)
 sudo bash install.sh --uninstall
 
 # Administração do dia a dia
@@ -118,9 +120,9 @@ journalctl -u agent2api -f
 
 Início no boot, reinício automático após travamento (`Restart=always`) e desligamento gracioso no SIGTERM (espera as requisições em andamento, então conexões SSE longas não são cortadas) já vêm configurados. Depois de editar `/etc/agent2api/agent2api.env`, rode `systemctl restart agent2api`.
 
-> **Atualização systemd com um clique**: instalações padrão incluem um programa de atualização restrito. Após confirmar no painel, ele baixa, valida independentemente o checksum oficial, faz backup e substitui os arquivos, reinicia e confirma o novo serviço. Contas e configurações são preservadas; o gateway continua sem privilégios e os arquivos do programa permanecem protegidos pelo root.
+> **Atualização systemd com um clique**: instalações padrão incluem o programa de atualização restrito. Após confirmar no painel, ele baixa, valida independentemente o checksum oficial, faz backup e substitui os arquivos, reinicia e confirma o novo serviço. A conta do serviço, as contas e as configurações são preservadas, e os arquivos do programa permanecem protegidos pelo root.
 >
-> Em instalações antigas, baixe um novo pacote do servidor que inclua esse recurso e execute `sudo bash install.sh --upgrade` uma vez na pasta extraída para instalar o componente. Contas de serviço ou caminhos personalizados não são sobrescritos; mantenha seu procedimento de implantação. Use `AGENT2API_SYSTEMD_UPDATE=0` para desativar a opção no painel, ou desative `agent2api-updater.socket` para desativar o componente. `AGENT2API_SELF_UPDATE` continua exclusivo do Docker.
+> Instalações antigas com a conta isolada `agent2api` continuam podendo usar a atualização com um clique; para migrar automaticamente para sua conta de login atual e liberar os recursos remotos de cliente, baixe o novo pacote do servidor e execute `sudo bash install.sh --upgrade` uma vez na pasta extraída (todas as contas e configurações são preservadas). Contas de serviço ou caminhos personalizados fora dos modos gerenciados não são sobrescritos; mantenha seu procedimento de implantação. Use `AGENT2API_SYSTEMD_UPDATE=0` para desativar a opção no painel, ou desative `agent2api-updater.socket` para desativar o componente. `AGENT2API_SELF_UPDATE` continua exclusivo do Docker.
 >
 > O componente usa um socket local, sem abrir portas de rede. As políticas de publicação e os dados de verificação vêm somente do site oficial. Se a validação independente precisar de um proxy, configure `HTTPS_PROXY` em `/etc/agent2api/updater.env`. Falhas na substituição restauram os arquivos antigos. Se a nova inicialização não for confirmada, os arquivos de recuperação ficam em `/opt/agent2api/.before-update-*` e a falha é informada; o banco de dados nunca é revertido automaticamente.
 
@@ -148,10 +150,22 @@ Tanto o administrador quanto a chave de gateway podem ser predefinidos por vari�
 | `AGENT2API_PROXY_API_KEY` | Predefine uma chave de gateway e dispensa "criar a primeira no painel" |
 | `AGENT2API_PROXY_HOME` | Diretório de dados |
 | `AGENT2API_HOST` / `AGENT2API_PROXY_PORT` | Endereço de escuta (padrão `0.0.0.0`) / porta (padrão `3065`) |
+| `AGENT2API_TLS_CERT` / `AGENT2API_TLS_KEY` | Caminhos da cadeia de certificados PEM e da chave privada sem senha. Defina ambos para usar HTTPS no gateway e no painel sem mudar as portas. Deixe ambos vazios para usar HTTP. Se faltar um ou a leitura falhar, o servidor não inicia. |
+| `AGENT2API_TRUSTED_PROXIES` | Lista branca de IPs/CIDRs de proxies reversos confiáveis separados por vírgula (ex.: `127.0.0.1/32,10.0.0.0/8`). Vazia por padrão (cabeçalhos de encaminhamento são ignorados); quando o par direto corresponde, o IP do cliente é resolvido da direita para a esquerda em `X-Forwarded-For` |
+| `AGENT2API_GATEWAY_MAX_BODY_BYTES` | Tamanho máximo do corpo de uma requisição de inferência em bytes (inteiro positivo, sem limite por padrão). Requisições maiores recebem HTTP 413. |
 | `AGENT2API_PANEL_PORT` | Separa o painel em outra porta: o plano de gerenciamento escuta nela e a porta principal serve apenas `/v1/*` |
 | `AGENT2API_ALLOW_NO_KEY` | `1` desativa o fail-closed (somente redes internas) |
 | `AGENT2API_LOG_FILE` | Caminho do arquivo de log; padrão `{diretório de dados}/logs/server.log` |
 | `AGENT2API_VERBOSE` | `1` ativa o log de debug |
+| `AGENT2API_BUN_PATH` | Caminho absoluto de um executável Bun local (1.2.0+) para plugins de script de terceiros; tem prioridade sobre as configurações da interface |
+| `AGENT2API_AGY_MAX_POOLED_PROCS` | Limite do pool de processos ociosos do Antigravity `agy acp` (padrão `4`, faixa 0–64; `0` encerra processos ociosos logo após o uso) |
+| `AGENT2API_AGY_IDLE_TTL_SECS` | Tempo limite de ociosidade para reciclagem de processos Antigravity `agy acp` (segundos, padrão `180`, faixa 10–3600) |
+
+**HTTPS**
+
+- A porta passa a aceitar apenas HTTPS. Conexões HTTP são encerradas sem redirecionamento. Troque `http://` por `https://` nos favoritos do navegador, nos clientes de IA e no aplicativo móvel. Para agentes locais que usam `https://127.0.0.1`, o cliente precisa confiar no certificado e o certificado deve cobrir esse IP.
+- O servidor verifica os arquivos a cada 30 segundos. No Unix, envie `SIGHUP` para verificar imediatamente. Só um par válido é aplicado às novas conexões. Em caso de falha, o servidor mantém o certificado anterior e tenta novamente sem interromper conexões abertas. No Docker, monte o diretório inteiro de certificados em modo somente leitura (por exemplo, `./certs:/tls:ro`) para que o contêiner veja os arquivos substituídos na renovação.
+- No Linux, por padrão, o `install.sh` executa o serviço systemd com a conta do usuário conectado. Se essa conta não puder ler os diretórios `/etc/letsencrypt/live` ou `archive` do Certbot, copie a cadeia e a chave após cada renovação para um diretório dedicado que o serviço possa ler, como `/etc/agent2api/tls`. Restrinja a leitura da chave privada. Somente o modo HTTPS trata `SIGHUP`. No modo HTTP, o sinal encerra o processo por padrão.
 
 No Linux coloque-as em `/etc/agent2api/agent2api.env`; no Windows edite a chave de registro do serviço `HKLM\SYSTEM\CurrentControlSet\Services\Agent2API\Environment` (o `install-service.ps1` grava as configurações básicas e, nas execuções seguintes, preserva as existentes, alterando apenas as opções informadas explicitamente como parâmetros).
 
@@ -192,11 +206,17 @@ Variáveis de ambiente (todas opcionais):
 | `AGENT2API_ADMIN_USER` + `AGENT2API_ADMIN_PASSWORD` | Predefine o administrador e a senha (a senha vai em texto puro e é transformada em hash na inicialização). Sem isso, use o cadastro no painel |
 | `AGENT2API_PANEL_PORT` | Painel em porta separada: ao definir, o painel (interface + `/api/*`) escuta só nessa porta e basta mapear a porta principal publicamente para manter o plano de gerenciamento interno (vincule a porta do painel ao loopback, como `127.0.0.1:3066:3066`) |
 | `AGENT2API_HOST` / `AGENT2API_PROXY_PORT` | Endereço de escuta (padrão `0.0.0.0`) / porta (padrão `3065`) |
+| `AGENT2API_TLS_CERT` / `AGENT2API_TLS_KEY` | Caminhos da cadeia de certificados PEM e da chave privada sem senha. Defina ambos para usar HTTPS no gateway e no painel sem mudar as portas. Deixe ambos vazios para usar HTTP. Se faltar um ou a leitura falhar, o servidor não inicia. |
+| `AGENT2API_TRUSTED_PROXIES` | Lista branca de IPs/CIDRs de proxies reversos confiáveis separados por vírgula (ex.: `127.0.0.1/32,10.0.0.0/8`). Vazia por padrão (cabeçalhos de encaminhamento são ignorados); quando o par direto corresponde, o IP do cliente é resolvido da direita para a esquerda em `X-Forwarded-For` |
+| `AGENT2API_GATEWAY_MAX_BODY_BYTES` | Tamanho máximo do corpo de uma requisição de inferência em bytes (inteiro positivo, sem limite por padrão). Requisições maiores recebem HTTP 413. |
 | `AGENT2API_ALLOW_NO_KEY` | `1` desativa o fail-closed (serve `/v1` mesmo sem chave configurada — só para redes internas) |
 | `AGENT2API_CAPTCHA_ENABLED` | Widget de verificação humana na tela de login: `1` ativado (padrão), `0` desativado |
+| `TZ` | Fuso horário do processo do contêiner (padrão `Asia/Shanghai`). Cortes diários de relatório/registro de requisições, aquecimento de contas, relatório diário de créditos, janelas de uso/limite de chaves e retenção de logs seguem esse valor. Fora da China, defina explicitamente (ex.: `UTC`); alterá-lo desloca todos esses limites diários |
 | `AGENT2API_SELF_UPDATE` | Ponto de atualização dentro do contêiner: `1` ativado por padrão (o painel oferece "Baixar e atualizar"); `0` desativa e deixa apenas a atualização manual |
 | `AGENT2API_IMAGE_CACHE_MB` | Limite do cache em memória de download das imagens geradas (MiB, padrão `128`, faixa 8–4096). Valores inválidos ou fora da faixa voltam ao padrão |
 | `AGENT2API_IMAGE_COMPRESS_CACHE_MB` | Limite do cache em memória do resultado da compactação de imagens de sessão (MiB, padrão `128`, faixa 8–4096, mesmas regras) |
+| `AGENT2API_AGY_MAX_POOLED_PROCS` | Limite do pool de processos ociosos do Antigravity `agy acp` (padrão `4`, faixa 0–64; `0` encerra processos ociosos logo após o uso) |
+| `AGENT2API_AGY_IDLE_TTL_SECS` | Tempo limite de ociosidade para reciclagem de processos Antigravity `agy acp` (segundos, padrão `180`, faixa 10–3600) |
 
 As atualizações de software e plugins consultam versões e baixam pacotes somente pelo [site oficial do Agent2API](https://agent2api.dev/downloads). Fontes personalizadas e aceleradores do GitHub não são mais aceitos, e nenhum token do GitHub é necessário. O proxy de saída para acessar o site pode ser escolhido nas configurações de atualização.
 
@@ -267,6 +287,49 @@ O aplicativo desktop escuta apenas em `127.0.0.1` por padrão. Em "Configuraçõ
 
 Os pacotes desktop incluem os recursos `ui/` do painel web. Ao ativar "Também expor o painel de gerenciamento web", dispositivos que alcançam o gateway podem abrir o painel no navegador e entrar. O alcance de acesso é o mesmo do gateway. Desativar essa opção apenas interrompe o fornecimento da interface web; o encaminhamento da API e o gerenciamento desktop local continuam disponíveis. **A janela desktop usa uma sessão local independente e não exige um login web adicional**. O acesso pelo navegador exige uma conta de administrador.
 
+### Proxy reverso (Nginx)
+
+Ao expor o painel ou o gateway atrás do Nginx, aumentar apenas `proxy_read_timeout` não basta:
+
+- **Desative buffering e gzip em `/api/panel/events`**: o servidor envia um heartbeat a cada 15 segundos e já define `X-Accel-Buffering: no` e `Cache-Control: no-cache, no-store, no-transform`, mas se o Nginx estiver com `gzip on` (ou houver uma CDN/proxy à frente comprimindo ou fazendo buffer), os pequenos blocos SSE podem ficar retidos até o frontend expirar e reconectar em loop.
+- **Encaminhe `/health` sem alterações**: o painel verifica periodicamente o JSON retornado por `/health`. Se o proxy bloquear, reescrever ou deixar de encaminhar `/health`, o aviso de desconexão aparecerá repetidamente no topo. Em implantações com portas separadas (`AGENT2API_PANEL_PORT`), a porta do painel também serve `/health` (versões `3.6.3` e anteriores não montavam `/health` na porta do painel, exigindo encaminhar `location = /health` para a porta do gateway no proxy reverso do painel).
+- **Preservar o IP real do cliente (opcional)**: por padrão, o gateway usa apenas o endereço TCP direto e ignora `X-Forwarded-For` / `X-Real-IP` para evitar falsificação. Atrás do Nginx ou outro proxy reverso, defina `AGENT2API_TRUSTED_PROXIES` no processo do gateway (por exemplo `127.0.0.1/32` na mesma máquina, ou o CIDR da rede do proxy; cadeias com múltiplos saltos são removidas da direita para a esquerda, e `X-Real-IP` não é usado isoladamente). Inclua apenas endereços de proxy sob seu controle.
+
+Configuração de referência:
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:3065;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $http_connection;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+}
+
+# Fluxo SSE do painel: desative buffer e gzip para enviar heartbeats imediatamente
+location = /api/panel/events {
+    proxy_pass http://127.0.0.1:3065;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_buffering off;
+    proxy_cache off;
+    gzip off;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+}
+```
+
+> Se houver outra CDN, WAF ou proxy reverso à frente do Nginx, desative também o buffering e a compressão para `/api/panel/events` (e para os endpoints de streaming em `/v1/`).
+
 ## Celular
 
 Há três formas — escolha a que precisar:
@@ -310,7 +373,7 @@ Na primeira execução aparece uma tela "Servidores". São três passos:
 
 **Limitações conhecidas do APK**:
 
-- Sem esquema, usa um endereço `http://` de rede local em texto claro. O risco é "interceptável na mesma rede local"; o gateway em si continua exigindo login de administrador. Para eliminar isso, configure TLS no gateway (um proxy reverso ou túnel serve) e informe um endereço `https://` — o esquema é preservado como digitado, e um certificado inválido faz o teste de conexão falhar na hora.
+- Sem esquema, usa um endereço `http://` de rede local em texto claro. O risco é "interceptável na mesma rede local"; o gateway em si continua exigindo login de administrador. Para eliminar isso, configure TLS no gateway (HTTPS nativo, proxy reverso ou túnel) e informe um endereço `https://` — o esquema é preservado como digitado, e um certificado inválido faz o teste de conexão falhar na hora.
 - A interface segue a versão do APK, não a do gateway. Se uma atualização do gateway adicionar telas novas, é preciso um APK mais novo para vê-las; mudanças apenas de dados não são afetadas.
 
 ### Instalar o IPA (iOS)

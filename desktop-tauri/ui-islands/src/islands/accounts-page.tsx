@@ -2,10 +2,11 @@
 
 import * as React from 'react'
 import { mountOnPage } from '../island-lazy'
+import { IslandErrorBoundary } from '../island-error-boundary'
 import { flushSync } from 'react-dom'
 import { createRoot } from 'react-dom/client'
 import { t } from '../i18n'
-import { Button, Checkbox, Input, ResponsiveSheet, SegmentedControl, cn, Card, Label, Empty, Table } from '@ui'
+import { Button, Checkbox, ResponsiveSheet, SearchInput, SegmentedControl, cn, Card, Label, Empty, Table } from '@ui'
 import { SearchableSelect } from '../../../ui-shared/searchable-select'
 import { TableFooter, useClientPaging } from './table-shell'
 import { useAccountsList } from './accounts-list-hook'
@@ -16,23 +17,33 @@ import { AccountsGroupOrder } from './accounts-group-order'
 import { shared, toast, type AccountRecord, type ColSettingsHandle } from './accounts-shared'
 import { isDesktopAccount, providerOf, supportsUsage } from './accounts-domain'
 import { ACCOUNT_COLUMNS, bindColumnGrips, columnWidths, tableMinWidth } from './accounts-columns'
+import { compareByDailyBurnDesc, dailyBurnRevision } from './accounts-daily-burn'
 import {
-  allAccounts, accountUsageRevision, accountBalanceRevision, bump, clearFilter, ensureProxyPoolOptions,
-  filterActive, getStore, groupSortRules, groupView, hiddenAccounts, installAccountsApi, normalizeProviderFilter, openBatchDialog,
-  providerSummaryList, queryAllUsage, cancelAllUsage, refreshList, reorderQueue, seats, segmentCounts,
-  setAllGroupsCollapsed, setAllPicked, setProviderFilter, setSearchFilter, setSegmentFilter,
-  snapshot, subscribe, subscribeProxyPool, syncGroupTotalPreference,
-  tokenUsageOf, usageEntryOf, GROUP_TOTAL_FILTERED_KEY,
+  allAccounts, accountUsageRevision, accountBalanceRevision, bump, clearFilter, dismissUsageBatch,
+  ensureProxyPoolOptions, failedUsageAccountIds, filterActive, findAccount, getStore, groupSortRules, groupView,
+  hiddenAccounts, installAccountsApi, normalizeGroupFilter, normalizeProviderFilter, openBatchDialog,
+  providerGroupOf, providerGroups, providerSummaryList,
+  queryAllUsage, queryFailedUsage, querySelectedUsage, cancelAllUsage, refreshList, reorderQueue,
+  seats, segmentCounts, setAllGroupsCollapsed, setAllPicked, setGroupFilter, setProviderFilter, setSearchFilter,
+  setSegmentFilter, setUsageFailedOnly, snapshot, subscribe, subscribeProxyPool,
+  syncGroupTotalPreference, tokenUsageOf, usageEntryOf, usageFailureStatusOf, GROUP_TOTAL_FILTERED_KEY,
 } from './accounts-data'
 import { TableHead } from './accounts-panels'
+import { computeBatchMetrics } from './accounts-usage-feedback'
+import { ToolbarUsageCapsule } from './accounts-usage-batch-capsule'
 import { AccountTableRow } from './accounts-table-row'
+import {
+  AccountsColdSkeleton, AccountsLoadingRail, AccountsSyncBadge, useAccountLoadingSignals,
+} from './accounts-loading-skeleton'
 import { bindQueueDrag, type QueueDrop } from './accounts-queue-drag'
 import { DesktopLaunchRecovery } from './accounts-desktop-recovery'
 import { AccountsDialogs } from './accounts-dialogs'
+import { AccountWarmupBanner } from './accounts-warmup'
 import { HiddenAccountsDrawer, HiddenAccountsEmptyNote, HiddenAccountsEntry, type HiddenAccountsDrawerHandle } from './accounts-hidden-notice'
 import { activeGroupSortRules, manualOrderBlockedMessage } from './accounts-group-settings'
-import { Badge, Spinner } from '@ui'
-import { Alert } from '@ui'
+import { Badge } from '@ui'
+import { useConnectionBannerState } from '../connection-status'
+import { AccountsColdErrorState, AccountsErrorFloatingBanner } from './accounts-error-banner'
 
 /** 列设置的句柄（注册在挂载后的布局 effect 里，见下方说明） */
 let colHandle: ColSettingsHandle | null = null
@@ -53,9 +64,9 @@ let tableEl: HTMLTableElement | null = null
 /** 表头已经同步过的「表格在不在 + 可见列与对齐」签名：只有它变了才重排表头（见 syncHead） */
 let headSignature = ''
 
-/** 当前可见列（顺序即配置顺序；列设置未就绪时退回全部列） */
+/** 当前可见列（顺序即配置顺序；列设置未就绪时按默认显隐兜底，避免首帧闪出隐藏列） */
 function visibleColumns(): Array<(typeof ACCOUNT_COLUMNS)[number] & { align: 'left' | 'center' | 'right' }> {
-  return colHandle ? colHandle.apply(ACCOUNT_COLUMNS) : ACCOUNT_COLUMNS
+  return colHandle ? colHandle.apply(ACCOUNT_COLUMNS) : ACCOUNT_COLUMNS.filter(column => column.visible !== false)
 }
 
 /** 触发一次重绘（store 换快照 → 订阅者重画） */
@@ -72,16 +83,18 @@ function requestRender(): void {
  */
 function syncHead(): void {
   const columns = visibleColumns()
-  const signature = `${tableEl ? 'T' : 'F'}|${columns.map(column => `${column.key}:${column.align}`).join('|')}`
+  const headerAlign = colHandle?.headerAlign?.() || 'center'
+  const signature = `${tableEl ? 'T' : 'F'}|${headerAlign}|${columns.map(column => `${column.key}:${column.align}`).join('|')}`
   if (signature === headSignature) return
   headSignature = signature
   shared().wbColSettings?.syncStaticHead('accounts', tableEl)
-  // 把手要放在「不是最后一列」的格子上：它绝对定位在右缘（right: -4px），钉在表格
-  // 右缘会顶出一条横向滚动条。「哪一列在最后」是用户配置出来的，所以按渲染后的位置判。
+  // 末列把手往里让 4px（col-grip-end，right: 0），既能拖动最后一列又不会在表格右缘顶出横向滚动条。
   const ths = [...(tableEl?.querySelectorAll('thead th') || [])]
   ths.forEach((th, index) => {
     const grip = th.querySelector('.col-grip') as HTMLElement | null
-    if (grip) grip.style.display = index === ths.length - 1 ? 'none' : ''
+    if (!grip) return
+    grip.style.display = ''
+    grip.classList.toggle('col-grip-end', index === ths.length - 1)
   })
 }
 
@@ -97,27 +110,61 @@ function AccountsPage() {
   const loaded = Boolean(snapshotData)
   const usageRevision = accountUsageRevision()
   const all = allAccounts()
-  const listRevision = `${accountDetailsRevision()}:${accountListSignature(all)}`
+  const listSignature = React.useMemo(() => accountListSignature(all), [all])
+  const listRevision = `${accountDetailsRevision()}:${listSignature}`
   const balanceRevision = accountBalanceRevision() + accountBalanceEventsRevision()
   const hidden = React.useMemo(() => hiddenAccounts(), [snapshotData])
   const hiddenDrawerRef = React.useRef<HiddenAccountsDrawerHandle>(null)
   const openHiddenAccounts = React.useCallback(() => hiddenDrawerRef.current?.open(), [])
+  const customGroupSettings = providerGroups()
+  const hasCustomGroups = customGroupSettings.groups.length > 0
+  const allProviderSummaries = providerSummaryList()
+  const matchedGroupProviders = React.useMemo(() => {
+    if (!hasCustomGroups || store.filter.group === 'all') return allProviderSummaries
+    return allProviderSummaries.filter(item => {
+      const assigned = providerGroupOf(item.id)
+      return store.filter.group === '__ungrouped__' ? assigned === '' : assigned === store.filter.group
+    })
+  }, [allProviderSummaries, hasCustomGroups, store.filter.group, customGroupSettings])
+  const groupFilterOptions = React.useMemo(() => {
+    if (!hasCustomGroups) return []
+    const counts = new Map<string, number>()
+    let ungrouped = 0
+    for (const item of allProviderSummaries) {
+      const assigned = providerGroupOf(item.id)
+      if (assigned) counts.set(assigned, (counts.get(assigned) || 0) + 1)
+      else ungrouped += 1
+    }
+    const options = [
+      { value: 'all', label: t('全部分组（{n}）', { n: allProviderSummaries.length }) },
+      ...customGroupSettings.groups.map(group => ({
+        value: group.id,
+        label: t('{label}（{count}）', { label: group.name, count: counts.get(group.id) || 0 }),
+      })),
+    ]
+    if (ungrouped > 0) {
+      options.push({ value: '__ungrouped__', label: t('未分组（{n}）', { n: ungrouped }) })
+    }
+    return options
+  }, [hasCustomGroups, allProviderSummaries, customGroupSettings])
   // groups = 要渲染的（当前筛选下一条都看不见的组不留空壳）；allGroups = 全部组，
   // 拼队列与「折叠 / 展开全部」都用它
   const { groups: filteredGroups, allGroups } = React.useMemo(() => groupView(usageEntryOf, tokenUsageOf),
-    [snapshotData, store.filter, store.sorting, usageRevision])
+    [snapshotData, store.filter, store.sorting, store.providerGroups, usageRevision])
   // 限流维度的分段把「余额不足已跳过 / Token 限额已跳过」都算进已限流
   // （isLimitedNow 的口径），所以筛选与计数要带上余额与 Token 两份读数的查找口
   // —— 缓存每次 bump 后这里重算
-  const localCounts = React.useMemo(() => segmentCounts(usageEntryOf, tokenUsageOf), [snapshotData, store.filter, store.sorting, usageRevision])
+  const localCounts = React.useMemo(() => segmentCounts(usageEntryOf, tokenUsageOf),
+    [snapshotData, store.filter, store.sorting, store.providerGroups, usageRevision])
   /**
-   * 提供商下拉的选项：`全部（N）` + 每一家（含 0 条的家 —— 清单要完整）。
-   * 数字是**家底的读数**（这家名下有几个账号），不随另外两档分段收窄：
-   * 它与分段徽标回答的不是同一个问题 ——「这一家里有多少个」而不是「点进去能看到几条」，
-   * 于是「哪家有账号、各有多少」不切页就能看到（家数动态，这也是它用下拉不用分段的原因）。
+   * 提供商下拉的选项：`全部（N）` + 当前分组范围内的每一家（含 0 条的家 —— 清单要完整）。
    */
-  const providerOptions = [{ value: 'all', label: t('全部（{n}）', { n: all.length }) }]
-    .concat(providerSummaryList().map(item => ({ value: item.id, label: t('{label}（{count}）', { label: t(item.label), count: item.count }) })))
+  const scopedAccountCount = React.useMemo(
+    () => matchedGroupProviders.reduce((sum, item) => sum + item.count, 0),
+    [matchedGroupProviders],
+  )
+  const providerOptions = [{ value: 'all', label: t('全部（{n}）', { n: hasCustomGroups && store.filter.group !== 'all' ? scopedAccountCount : all.length }) }]
+    .concat(matchedGroupProviders.map(item => ({ value: item.id, label: t('{label}（{count}）', { label: t(item.label), count: item.count }) })))
   /** 真正会渲染出来的行（组序 → 组内序）。全选 / 计数 / 分页都以它为基准：
    *  被隐藏的组（一个启用的都没有）不该算进「当前看到的这些」—— 否则「全选（8 个）」
    *  会连看不见的行一起勾上，数字也对不上。分段计数（工具条那几枚徽标）另一回事：
@@ -125,31 +172,79 @@ function AccountsPage() {
   const shown = React.useMemo(() => filteredGroups.flatMap(group => group.accounts), [filteredGroups])
   const seatMap = React.useMemo(() => seats(), [snapshotData, store.sorting])
   const columns = visibleColumns()
-  /** 默认每页 50 条；选择全部时按滚动窗口分批读取，不一次展开全部账号。 */
+  const showDailyBurn = columns.some(column => column.key === 'dailyburn')
+  const [burnSortDesc, setBurnSortDesc] = React.useState(false)
+  const burnRevision = dailyBurnRevision()
+  React.useEffect(() => {
+    if (!showDailyBurn && burnSortDesc) setBurnSortDesc(false)
+  }, [showDailyBurn, burnSortDesc])
+  /** 默认每页 50 条；选择全部时按滚动窗口每批 50 条分批读取，不一次展开全部账号。 */
   const [remoteTotal, setRemoteTotal] = React.useState(shown.length)
   const paging = useClientPaging(snapshotData?.indexOnly ? remoteTotal : shown.length, 'accounts', { defaultSize: 50 })
   const filterSignature = JSON.stringify(store.filter)
   const pageFilter = React.useRef(filterSignature)
   const filterChanged = pageFilter.current !== filterSignature
+  const queryProviders = React.useMemo(() => {
+    if (store.filter.provider !== 'all') return [store.filter.provider]
+    if (hasCustomGroups && store.filter.group !== 'all') {
+      const ids = matchedGroupProviders.map(item => item.id)
+      return ids.length ? ids : ['__empty_provider_group__']
+    }
+    return []
+  }, [store.filter.provider, store.filter.group, hasCustomGroups, matchedGroupProviders])
   const listQuery = {
-    q: store.filter.q, providers: store.filter.provider === 'all' ? [] : [store.filter.provider],
+    q: store.filter.q, providers: queryProviders,
     enabled: store.filter.enabled, limit: store.filter.limit,
     collapsed: [...store.collapsed], groupTotalFiltered: store.groupTotalFiltered,
     offset: paging.paged && !filterChanged ? (paging.page - 1) * Number(paging.size) : 0,
-    pageSize: paging.paged ? Number(paging.size) : 100,
+    pageSize: paging.paged ? Number(paging.size) : 50,
   }
   const listView = { snapshot: snapshotData, groups: allGroups, counts: localCounts, sorting: store.sorting }
-  const accountList = useAccountsList(listQuery, !paging.paged, listRevision, listView, balanceRevision)
-  const pageRows = React.useMemo(() => (accountList.data?.accounts || (snapshotData?.indexOnly ? [] : paging.slice(shown)))
+  const accountList = useAccountsList(listQuery, !paging.paged, listRevision, listView, balanceRevision, store.detailRecoveryRevision)
+  const rawPageRows = React.useMemo(() => (accountList.data?.accounts || (snapshotData?.indexOnly ? [] : paging.slice(shown)))
     .filter(account => !store.collapsed.has(providerOf(account))), [accountList.data?.accounts, snapshotData, paging.slice, shown, store.collapsed])
+  const isAccountUsageFailed = React.useCallback((account: AccountRecord) => {
+    const task = store.usageTasks.get(account.id)
+    return task?.status === 'failed' || task?.status === 'timeout' || Boolean(usageFailureStatusOf(account))
+  }, [store.usageTasks, usageRevision])
+  const pageRows = React.useMemo(() => {
+    const base = store.usageFailedOnly ? rawPageRows.filter(isAccountUsageFailed) : rawPageRows
+    if (!burnSortDesc || !showDailyBurn) return base
+    const byProvider = new Map<string, AccountRecord[]>()
+    const order: string[] = []
+    for (const account of base) {
+      const provider = providerOf(account)
+      const list = byProvider.get(provider)
+      if (list) list.push(account)
+      else {
+        order.push(provider)
+        byProvider.set(provider, [account])
+      }
+    }
+    return order.flatMap(provider => [...(byProvider.get(provider) || [])].sort(compareByDailyBurnDesc))
+  }, [rawPageRows, store.usageFailedOnly, isAccountUsageFailed, burnSortDesc, showDailyBurn, burnRevision])
+  const failedUsageIds = React.useMemo(() => failedUsageAccountIds(), [snapshotData, store.usageTasks, usageRevision])
+  const batchMetrics = React.useMemo(
+    () => (store.usageBatch && !store.usageBatch.dismissed ? computeBatchMetrics(store.usageBatch, store.usageTasks) : null),
+    [store.usageBatch, store.usageTasks, usageRevision],
+  )
+  const startingAllUsage = store.usageStarting.has('*')
+  const anyUsageInflight = store.usageBusy || store.usageInflight.size > 0
+  const selectedUsageIds = React.useMemo(
+    () => [...store.selected].filter(id => {
+      const account = findAccount(id)
+      return Boolean(account && supportsUsage(account) && account.available !== false)
+    }),
+    [store.selected, all, listRevision],
+  )
   const counts = (accountList.data?.counts as Record<string, number> | undefined) || localCounts
   const groups = React.useMemo(() => {
     const summaries = new Map((accountList.data?.groups || []).map(group => [group.provider, group]))
     const pageProviders = new Set(pageRows.map(providerOf))
     return allGroups.filter(group => pageProviders.has(group.provider)
-      || store.collapsed.has(group.provider) && (summaries.get(group.provider)?.matched ?? group.accounts.length) > 0)
+      || (!store.usageFailedOnly && store.collapsed.has(group.provider) && (summaries.get(group.provider)?.matched ?? group.accounts.length) > 0))
       .map(group => ({ ...group, summary: summaries.get(group.provider) }))
-  }, [allGroups, accountList.data?.groups, pageRows, store.collapsed])
+  }, [allGroups, accountList.data?.groups, pageRows, store.collapsed, store.usageFailedOnly])
   React.useEffect(() => { if (accountList.data) setRemoteTotal(accountList.data.displayTotal) }, [accountList.data?.displayTotal])
   React.useEffect(() => {
     pageFilter.current = filterSignature
@@ -157,17 +252,20 @@ function AccountsPage() {
     if (listRef.current) listRef.current.scrollTop = 0
   }, [filterSignature, store.groupTotalFiltered])
   React.useEffect(() => { if (listRef.current) listRef.current.scrollTop = 0 }, [paging.page, paging.size])
-  const [groupOrderOpen, setGroupOrderOpen] = React.useState(false)
-  const groupLocked = allGroups.length < 2 || store.filter.provider !== 'all'
+  const [groupOrderState, setGroupOrderState] = React.useState<{ open: boolean; focusProvider?: string }>({ open: false })
+  const openGroupOrder = React.useCallback((focusProvider?: string) => {
+    setGroupOrderState({ open: true, focusProvider })
+  }, [])
+  const groupLocked = allGroups.length < 2 || store.filter.provider !== 'all' || (hasCustomGroups && store.filter.group !== 'all')
   const groupUnavailableMessage = allGroups.length < 2
     ? t('只有一个提供商，无需调整顺位')
-    : store.filter.provider !== 'all'
-      ? t('当前只筛选了单个提供商，请先切回「全部」或使用「调整提供商顺序」')
+    : store.filter.provider !== 'all' || (hasCustomGroups && store.filter.group !== 'all')
+      ? t('当前按分组或提供商筛选中，请先切回「全部」或使用「分组与排序」')
       : filterActive()
-        ? t('当前筛选只显示了 1 个提供商，可清除筛选或使用「调整提供商顺序」')
+        ? t('当前筛选只显示了 1 个提供商，可清除筛选或使用「分组与排序」')
         : paging.paged
-          ? t('当前页只显示了 1 个提供商，可折叠分组、每页选「全部」或使用「调整提供商顺序」')
-          : t('当前视口只显示了 1 个提供商，可先折叠分组或使用「调整提供商顺序」')
+          ? t('当前页只显示了 1 个提供商，可折叠分组、每页选「全部」或使用「分组与排序」')
+          : t('当前视口只显示了 1 个提供商，可先折叠分组或使用「分组与排序」')
   const groupGripLocked = groupLocked || groups.length < 2
 
   // 代理列的选项（「网络代理」页的池条目）没就绪就补拉（节流 30 秒，失败不缓存）。
@@ -183,7 +281,10 @@ function AccountsPage() {
 
   // 存盘里筛的那一家已经不在摘要里（账号删光、家也删了）就复位成「全部」—— 否则下拉
   // 找不到那一项、回落显示「全部」，列表却仍按它过滤（见 store 的 normalizeProviderFilter）
-  React.useEffect(() => { normalizeProviderFilter() }, [store.version])
+  React.useEffect(() => {
+    normalizeGroupFilter()
+    normalizeProviderFilter()
+  }, [store.version])
 
   // 设置页拨了「积分合计只统计当前筛选出来的账号」之后，本页要立刻按新口径重画。
   // 本页自己的写入走 store（同文档内 localStorage 不触发自己的 storage 事件），
@@ -219,6 +320,8 @@ function AccountsPage() {
         columns: ACCOUNT_COLUMNS.map(column => ({
           key: column.key,
           label: column.label,
+          desc: column.desc,
+          visible: column.visible,
           align: column.align,
           legacyAlign: column.legacyAlign,
         })),
@@ -275,7 +378,8 @@ function AccountsPage() {
   const [filterOpen, setFilterOpen] = React.useState(false)
   /** 当前生效的筛选条数：给「筛选」按钮上的角标用，让用户知道列表被收窄了 */
   const activeFilterCount =
-    (store.filter.provider !== 'all' ? 1 : 0)
+    (hasCustomGroups && store.filter.group !== 'all' ? 1 : 0)
+    + (store.filter.provider !== 'all' ? 1 : 0)
     + (String(store.filter.q || '').trim() ? 1 : 0)
     + (store.filter.enabled !== 'all' ? 1 : 0)
     + (store.filter.limit !== 'all' ? 1 : 0)
@@ -361,15 +465,54 @@ function AccountsPage() {
 
   const displayRanks = React.useMemo(() => new Map((accountList.data?.displayIds || shown.map(account => account.id))
     .map((id, index) => [id, index + 2])), [accountList.data?.displayIds, shown])
+  const failedDetailIds = React.useMemo(
+    () => pageRows.filter(account => account.detailsLoaded === false && accountList.detailErrorIds.has(account.id)).map(account => account.id),
+    [pageRows, accountList.detailErrorIds],
+  )
+  const pendingDetailCount = React.useMemo(
+    () => pageRows.filter(account => account.detailsLoaded === false && !accountList.detailErrorIds.has(account.id)).length,
+    [pageRows, accountList.detailErrorIds],
+  )
+  const loadedDetailCount = Math.max(0, pageRows.length - pendingDetailCount - failedDetailIds.length)
+  const connectionBanner = useConnectionBannerState()
+  const listErrorMessage = accountList.error || store.listError
+  const globalOfflineActive = connectionBanner.waiting && connectionBanner.kind !== 'starting'
+  const [errorDismissed, setErrorDismissed] = React.useState(false)
+  React.useEffect(() => { setErrorDismissed(false) }, [listErrorMessage])
+  const loadingSignals = useAccountLoadingSignals({
+    loaded,
+    hasError: Boolean(listErrorMessage),
+    busy: accountList.loading || store.listBusy,
+    pendingRows: pendingDetailCount,
+  })
+  const listSyncing = loadingSignals.visible || store.listBusy || accountList.loading
+  const showFloatingListError = loaded && Boolean(listErrorMessage) && !globalOfflineActive && !listSyncing && !errorDismissed
+  const showDismissedRetryLink = loaded && Boolean(listErrorMessage) && !globalOfflineActive && !listSyncing && errorDismissed
+  const retryListLoad = React.useCallback(() => {
+    setErrorDismissed(false)
+    void refreshList({ feedback: true })
+  }, [])
+  const showColdSkeleton = (!loaded && !listErrorMessage)
+    || (loaded && accountList.loading && !pageRows.length && (accountList.data?.total ?? shown.length) > 0)
+  const retrySingleDetail = React.useCallback((id: string) => accountList.retryDetails([id]), [accountList.retryDetails])
   const columnsKey = columns.map(column => `${column.key}:${column.align}`).join('|')
   function renderRow(account: AccountRecord, rank: number, index?: number, measure?: (element: HTMLTableRowElement | null) => void) {
     return <AccountTableRow key={account.id} account={account} rank={rank}
       position={seatMap.get(account.id)?.position || 1} columns={columns} columnsKey={columnsKey}
-      index={index} displayRank={displayRanks.get(account.id)} measure={measure} namesHidden={store.namesHidden} />
+      index={index} displayRank={displayRanks.get(account.id)} measure={measure} namesHidden={store.namesHidden}
+      detailFailed={accountList.detailErrorIds.has(account.id)} onRetryDetail={retrySingleDetail} />
   }
 
   return (
     <>
+      {showFloatingListError ? (
+        <AccountsErrorFloatingBanner
+          message={listErrorMessage}
+          busy={store.listBusy}
+          onRetry={retryListLoad}
+          onDismiss={() => setErrorDismissed(true)}
+        />
+      ) : null}
       <Card render={<section />} className='panel account-table'>
         <DesktopLaunchRecovery />
         <div className='toolbar'>
@@ -392,6 +535,26 @@ function AccountsPage() {
               是**动态**的（后端注册表加一家就多一项），分段按钮会随家数增长把工具条挤成
               一团；选项里带账号数（`WorkBuddy 国内版（14）`），于是「哪家有账号、各有多少」
               不用切页就能看到。取值与计数都以 store 为准（受控） */}
+          {/* 方案 B：已建自定义分组时，在提供商筛选左侧显示「分组」下拉框；未建分组时完全隐藏，零额外占位 */}
+          {hasCustomGroups ? (
+            <>
+              <div className='group' data-custom-group='1'>
+                <span className='label'>{t('分组')}</span>
+                <SearchableSelect
+                  value={store.filter.group}
+                  options={groupFilterOptions}
+                  onValueChange={setGroupFilter}
+                  displayValue={groupFilterOptions.find(item => item.value === store.filter.group)?.label || t('全部分组')}
+                  searchPlaceholder={t('搜索分组…')}
+                  emptyHint={t('没有匹配的分组')}
+                  className='max-w-none min-w-0 w-full min-[768px]:max-w-[176px] min-[768px]:min-w-[116px] min-[768px]:w-auto'
+                  aria-label={t('按自定义分组筛选账号')}
+                />
+              </div>
+              <div className='divider' data-custom-group-divider='1' />
+            </>
+          ) : null}
+
           <div className='group' data-provider-group='1'>
             <span className='label'>{t('提供商')}</span>
             <SearchableSelect
@@ -412,9 +575,13 @@ function AccountsPage() {
               （accounts-domain 的 matchesFilter），命中的行留在它自己的组里 */}
           <div className='group'>
             <span className='label'>{t('搜索')}</span>
-            <Input className='acct-search' type='search' value={store.filter.q}
-              placeholder={t('账号名 / 邮箱 / 备注')} aria-label={t('搜索账号')}
-              onChange={event => setSearchFilter(event.currentTarget.value)} />
+            <SearchInput
+              className='acct-search w-[clamp(150px,22vw,220px)]'
+              value={store.filter.q}
+              placeholder={t('账号名 / 邮箱 / 备注')}
+              aria-label={t('搜索账号')}
+              onValueChange={setSearchFilter}
+            />
           </div>
           <div className='divider' />
 
@@ -458,21 +625,21 @@ function AccountsPage() {
                 shared().wbAddAccountModal?.open?.()
                 shared().wbAccountAddForms?.syncAddProvider?.()
               }}>{t('添加账号')}</Button>
-            <Button id='btn-query-usage' variant='outline'
-              disabled={store.usageStarting.has('*') || !all.some(supportsUsage)}
-              title={t('查询全部账号的余额（含已禁用账号 —— 禁用只表示不参与转发）')}
-              onClick={() => void queryAllUsage()}>{store.usageStarting.has('*') ? t('启动中…') : store.usageBusy ? t('重新查询') : t('查询余额')}</Button>
-            {store.usageBusy ? <Button variant='outline' onClick={() => void cancelAllUsage()}>{t('取消查询')}</Button> : null}
+            <ToolbarUsageCapsule
+              disabled={startingAllUsage || (!anyUsageInflight && !all.some(supportsUsage))}
+              startingAll={startingAllUsage}
+              anyInflight={anyUsageInflight}
+              onlyFailed={store.usageFailedOnly}
+              onQueryAll={() => void queryAllUsage()}
+              onCancelAll={() => void cancelAllUsage()}
+              onRetryFailed={() => void queryFailedUsage()}
+              onToggleOnlyFailed={() => setUsageFailedOnly(!store.usageFailedOnly)}
+              onDismiss={() => dismissUsageBatch()}
+            />
           </div>
         </div>
 
-        {store.listError || accountList.error ? (
-          <Alert variant='destructive' className='acct-load-error' role='alert'>
-            {loaded
-              ? t('刷新账号列表失败，当前仍显示上一次成功读取的数据：{message}', { message: accountList.error || store.listError })
-              : t('账号列表加载失败，请点击「刷新」重试：{message}', { message: accountList.error || store.listError })}
-          </Alert>
-        ) : null}
+        <AccountWarmupBanner />
 
 
         <div className={cn('batch-bar', active && 'active')} id='batch-bar'>
@@ -498,6 +665,35 @@ function AccountsPage() {
               ? t('{groups} 家 · 显示 {rows} 行', { groups: groups.length, rows: visibleIds.length })
               : ''}
           </span>
+          <AccountsSyncBadge
+            visible={loadingSignals.visible}
+            cold={loadingSignals.cold}
+            slow={loadingSignals.slow}
+            loadedCount={loadedDetailCount}
+            totalCount={pageRows.length}
+          />
+          {showDismissedRetryLink ? (
+            <Button variant='ghost' size='xs' className='link-btn text-destructive' onClick={retryListLoad}>
+              {t('上次刷新失败 · 重试')}
+            </Button>
+          ) : null}
+          {!loadingSignals.visible && failedDetailIds.length > 0 ? (
+            <Button variant='ghost' size='xs' className='link-btn text-destructive'
+              onClick={() => accountList.retryDetails(failedDetailIds)}>
+              {t('重试 {n} 个超时账号', { n: failedDetailIds.length })}
+            </Button>
+          ) : null}
+          {store.usageFailedOnly ? (
+            <Button variant='ghost' size='xs' className='link-btn'
+              onClick={() => setUsageFailedOnly(false)}>{t('清除「仅看失败」')}</Button>
+          ) : null}
+          {!batchMetrics && !anyUsageInflight && failedUsageIds.length > 0 ? (
+            <Button variant='ghost' size='xs' className='link-btn text-destructive'
+              title={t('仅重新查询上次余额查询失败的账号')}
+              onClick={() => void queryFailedUsage()}>
+              {t('重试 {n} 个失败账号', { n: failedUsageIds.length })}
+            </Button>
+          ) : null}
           {filterActive() ? (
             <Button id='btn-clear-filter' variant='ghost' size='xs'
               title={t('清空搜索与三个筛选档位，回到全部账号')}
@@ -513,7 +709,7 @@ function AccountsPage() {
             {/* 这一组只管「这张表怎么看」：哪些账号还没显示、分组要不要收起来、显示哪几列。
                 它们与右边那颗「批量操作」（对选中的账号动手）不是一类，所以排在前面 ——
                 批量操作平时不出现，勾了账号才冒出来，扫一眼就知道右边那颗是「现在要做事了」 */}
-            <Button variant='outline' disabled={allGroups.length < 2} onClick={() => setGroupOrderOpen(true)}>{t('调整提供商顺序')}</Button>
+            <Button variant='outline' disabled={!allProviderSummaries.length && !allGroups.length} onClick={() => openGroupOrder()}>{t('分组与排序')}</Button>
             <HiddenAccountsEntry hidden={hidden} onOpen={openHiddenAccounts} />
             {/* 折叠是「只看某几家」的入口：一家几十条时，收起不关心的那些比筛选更顺手。
                 「全部」就是全部 —— 作用对象是全部组，不按当前筛选收窄（见 store 里
@@ -530,6 +726,13 @@ function AccountsPage() {
             {/* 批量操作只在**勾了账号**时出现：没勾选时它是一颗永远点不动的灰按钮，占着位置
                 还让人以为少了什么。清空选择也不必再给一颗「取消选择」—— 同一行左边那颗
                 「全选当前筛选结果」的勾就能取消全选，而逐行取消是行上的勾，都不缺入口 */}
+            {active && selectedUsageIds.length > 0 ? (
+              <Button variant='outline'
+                title={t('仅查询当前已勾选账号的余额')}
+                onClick={() => void querySelectedUsage(selectedUsageIds)}>
+                {t('查已选余额 ({n})', { n: selectedUsageIds.length })}
+              </Button>
+            ) : null}
             {active ? (
               <Button id='btn-batch-open' variant='default'
                 onClick={() => openBatchDialog([...store.selected], 'enable')}>{t('批量操作')}</Button>
@@ -537,44 +740,57 @@ function AccountsPage() {
           </div>
         </div>
 
-        <div className='acct-scroll' id='account-list' ref={listRef}>
-          <div className='sr-only' role='status' aria-live='polite'>
-            {accountList.loading ? t('正在加载…') : t('共 {total} 个 · 本页 {count} 个', { total: accountList.data?.total ?? shown.length, count: pageRows.length })}
+        <div className='acct-loading-wrap'>
+          <AccountsLoadingRail active={loadingSignals.visible} slow={loadingSignals.slow} scrollRef={listRef} />
+          <div className='acct-scroll' id='account-list' ref={listRef}>
+            <div className='sr-only' role='status' aria-live='polite'>
+              {loadingSignals.visible ? t('正在加载…') : t('共 {total} 个 · 本页 {count} 个', { total: accountList.data?.total ?? shown.length, count: pageRows.length })}
+            </div>
+            {!loaded && listErrorMessage && !listSyncing ? (
+              <AccountsColdErrorState message={listErrorMessage} busy={store.listBusy} onRetry={retryListLoad} />
+            ) : loaded && !all.length ? (
+              hidden.total > 0
+                ? <HiddenAccountsEmptyNote hidden={hidden} onOpen={openHiddenAccounts} />
+                : <Empty className='empty'>{t('暂无账号，请点击右上角「添加账号」')}</Empty>
+            ) : loaded && !(accountList.data?.total ?? shown.length) ? (
+              <Empty className='empty'>
+                {t('当前筛选条件下没有账号')}
+                {filterActive() ? (
+                  <Button size='default' variant='ghost' type='button' className='link-btn' onClick={() => clearFilter()}>{t('清除筛选')}</Button>
+                ) : null}
+              </Empty>
+            ) : loaded && store.usageFailedOnly && !pageRows.length ? (
+              <Empty className='empty'>
+                {t('当前没有查询失败的账号')}
+                <Button size='default' variant='ghost' type='button' className='link-btn' onClick={() => setUsageFailedOnly(false)}>
+                  {t('清除「仅看失败」')}
+                </Button>
+              </Empty>
+            ) : (
+              <Table container={false} className='acct-table' ref={setTableElement}
+                aria-rowcount={(accountList.data?.displayTotal ?? shown.length) + 1}
+                aria-busy={loadingSignals.visible}
+                style={{ minWidth: `${tableMinWidth(columns.map(column => column.key))}px` }}>
+                {/* 上面那条 min-width 是「弹性列压到只剩 FLEX_MIN_WIDTH、再窄就横滚」的那条线，
+                    由列宽算出（不再由 CSS 写死，见 accounts-columns 的 tableMinWidth） */}
+                <ColGroup />
+                <TableHead namesHidden={store.namesHidden} allPicked={allPicked} somePicked={somePicked}
+                  selectionLabel={paging.paged ? t('选择本页账号') : t('选择已加载账号')}
+                  disabled={showColdSkeleton || !visibleIds.length} onToggleAll={next => setAllPicked(visibleIds, next)}
+                  burnSortDesc={burnSortDesc} onToggleBurnSort={() => setBurnSortDesc(prev => !prev)} />
+                {showColdSkeleton ? (
+                  <AccountsColdSkeleton columns={columns} />
+                ) : (
+                  <AccountsListBody groups={groups} accounts={pageRows} collapsed={store.collapsed} columns={columns.length}
+                    columnDefs={columns} detailErrorIds={accountList.detailErrorIds}
+                    continuous={!paging.paged} loading={accountList.loading} total={accountList.data?.displayTotal ?? shown.length} scrollRef={listRef}
+                    loadMore={accountList.loadMore} renderRow={renderRow}
+                    groupLocked={groupGripLocked} groupLockTitle={groupUnavailableMessage} showDailyBurn={showDailyBurn}
+                    onOpenGroupOrder={openGroupOrder} />
+                )}
+              </Table>
+            )}
           </div>
-          {!loaded ? (
-            <Empty className='empty'>
-              {store.listError
-                ? t('账号列表加载失败，请点击「刷新」重试')
-                : <><Spinner />{t('正在加载…')}</>}
-            </Empty>
-          ) : !all.length ? (
-            hidden.total > 0
-              ? <HiddenAccountsEmptyNote hidden={hidden} onOpen={openHiddenAccounts} />
-              : <Empty className='empty'>{t('暂无账号，请点击右上角「添加账号」')}</Empty>
-          ) : !(accountList.data?.total ?? shown.length) ? (
-            <Empty className='empty'>
-              {t('当前筛选条件下没有账号')}
-              {filterActive() ? (
-                <Button size='default' variant='ghost' type='button' className='link-btn' onClick={() => clearFilter()}>{t('清除筛选')}</Button>
-              ) : null}
-            </Empty>
-          ) : (
-            <Table container={false} className='acct-table' ref={setTableElement}
-              aria-rowcount={(accountList.data?.displayTotal ?? shown.length) + 1}
-              aria-busy={accountList.loading}
-              style={{ minWidth: `${tableMinWidth(columns.map(column => column.key))}px` }}>
-              {/* 上面那条 min-width 是「弹性列压到只剩 FLEX_MIN_WIDTH、再窄就横滚」的那条线，
-                  由列宽算出（不再由 CSS 写死，见 accounts-columns 的 tableMinWidth） */}
-              <ColGroup />
-              <TableHead namesHidden={store.namesHidden} allPicked={allPicked} somePicked={somePicked}
-                selectionLabel={paging.paged ? t('选择本页账号') : t('选择已加载账号')}
-                disabled={!visibleIds.length} onToggleAll={next => setAllPicked(visibleIds, next)} />
-              <AccountsListBody groups={groups} accounts={pageRows} collapsed={store.collapsed} columns={columns.length}
-                continuous={!paging.paged} loading={accountList.loading} total={accountList.data?.displayTotal ?? shown.length} scrollRef={listRef}
-                loadMore={accountList.loadMore} renderRow={renderRow}
-                groupLocked={groupGripLocked} groupLockTitle={groupUnavailableMessage} />
-            </Table>
-          )}
         </div>
 
         {/* 页脚是纯控制条（读数 / 每页条数 / 跳页 / 翻页器，通用件 table-shell.tsx）。
@@ -595,7 +811,12 @@ function AccountsPage() {
         />
       </Card>
       <AccountsDialogs />
-      {groupOrderOpen ? <AccountsGroupOrder onClose={() => setGroupOrderOpen(false)} /> : null}
+      {groupOrderState.open ? (
+        <AccountsGroupOrder
+          focusProvider={groupOrderState.focusProvider}
+          onClose={() => setGroupOrderState({ open: false })}
+        />
+      ) : null}
       <HiddenAccountsDrawer ref={hiddenDrawerRef} hidden={hidden} />
     </>
   )
@@ -624,6 +845,7 @@ function ColGroup() {
       {col('limits')}
       {col('expiry')}
       {col('usage')}
+      {col('dailyburn')}
       {col('actions')}
     </colgroup>
   )
@@ -647,7 +869,13 @@ function mount(): void {
   if (!section) return
   section.replaceChildren()
   root = createRoot(section)
-  flushSync(() => { root!.render(<AccountsPage />) })
+  flushSync(() => {
+    root!.render(
+      <IslandErrorBoundary mode='page' scope='AccountsPage'>
+        <AccountsPage />
+      </IslandErrorBoundary>,
+    )
+  })
 }
 
 // 对外契约与连接数轮询都在模块求值时完成（app.js 的 refresh() 是异步的，但

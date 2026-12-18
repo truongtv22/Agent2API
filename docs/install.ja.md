@@ -101,13 +101,15 @@ cd agent2api-server-linux-amd64      # 展開後のディレクトリ名に合�
 sudo bash install.sh
 ```
 
-スクリプトは `agent2api` システムアカウント（ログイン不可）を作成し、プログラムを `/opt/agent2api`、データを `/var/lib/agent2api`、設定を `/etc/agent2api/agent2api.env` に配置し、systemd ユニットを `enable + start` します。
+スクリプトはデフォルトで**現在のログインユーザー**で実行します（ログイン不可のシステムアカウントは作成しません。`sudo` 実行時は呼び出し元ユーザー、`root` 直接実行時は `root` になります。別の既存ログインユーザーを指定する場合は `sudo bash install.sh --user <ユーザー名>` を使用）。プログラムを `/opt/agent2api`、データを `/var/lib/agent2api`、設定を `/etc/agent2api/agent2api.env` に配置し、systemd ユニットを `enable + start` します。
+
+書き込みはデータディレクトリと対象ユーザーのホームディレクトリのみに制限され（プログラムディレクトリ・システム領域・他ユーザーのホームは引き続き読み取り専用で保護）、インストール直後から**リモートクライアントのアカウント切替、サーバー側クライアント設定、MCP/Skill 導入、直接利用量収集**に対応します。完全な隔離が必要な場合は Docker をご利用ください。
 
 ```bash
-# アップグレード（データと設定は保持。旧バイナリは .bak に退避）
+# アップグレード（データと設定を保持、旧バイナリは .bak に退避。旧版の隔離モード環境は現在のログインユーザーへ自動移行）
 sudo bash install.sh --upgrade
 
-# アンインストール（データは保持）。--purge を付けるとデータと設定ごと削除
+# アンインストール（データは保持）。--purge でデータと設定も削除（個人ログインアカウントは削除しません）
 sudo bash install.sh --uninstall
 
 # 日常の管理
@@ -118,9 +120,9 @@ journalctl -u agent2api -f
 
 起動時の自動開始、クラッシュ後の自動再起動（`Restart=always`）、SIGTERM での優雅な停止（処理中のリクエストを待ってから終了するため、SSE の長時間接続が切れません）はすべて設定済みです。`/etc/agent2api/agent2api.env` を編集したら `systemctl restart agent2api` で反映します。
 
-> **systemd ワンクリック更新**：標準インストールには権限を制限した更新プログラムが含まれます。パネルで更新を確認すると、ダウンロード、公式チェックサムの独立検証、バックアップと置換、再起動、新版サービスの確認まで実行します。アカウントと設定は保持され、ゲートウェイは一般ユーザーのまま、プログラムファイルは root 所有のままです。
+> **systemd ワンクリック更新**：標準インストールには制限付き更新プログラムが含まれます。パネルで更新を確認すると、ダウンロード、公式チェックサムの独立検証、バックアップと置換、再起動、新版サービスの確認まで実行します。サービスの実行アカウント・アカウントデータ・設定はすべて保持され、プログラムファイルは root 所有のまま保護されます。
 >
-> 旧インストールでは、この機能を含む新サーバーパッケージを取得し、そのディレクトリで一度 `sudo bash install.sh --upgrade` を実行して更新コンポーネントを導入してください。カスタムサービスアカウントやパスは上書きしません。従来の手順で更新してください。`AGENT2API_SYSTEMD_UPDATE=0` でパネルの入口を無効化でき、`agent2api-updater.socket` を無効にすると更新コンポーネントも停止します。`AGENT2API_SELF_UPDATE` は引き続き Docker 専用です。
+> 旧版の隔離アカウント `agent2api` で構築済みの環境もパネルから通常通りワンクリック更新できます。リモートクライアント機能を使うため現在のログインユーザーへ移行するには、新サーバーパッケージを展開して `sudo bash install.sh --upgrade` を一度実行してください（アカウントと設定はすべて保持されます）。公式管理外のカスタムサービスアカウントやパスは上書きしません。従来の手順で更新してください。`AGENT2API_SYSTEMD_UPDATE=0` でパネルの入口を無効化でき、`agent2api-updater.socket` を無効にすると更新コンポーネントも停止します。`AGENT2API_SELF_UPDATE` は引き続き Docker 専用です。
 >
 > 更新プログラムはローカル socket を使用し、ネットワークポートは公開しません。公開ポリシーと検証情報は公式サイトからのみ取得します。独立検証にプロキシが必要な場合は `/etc/agent2api/updater.env` に `HTTPS_PROXY` を設定できます。置換失敗時は旧ファイルに復元します。新版の起動を確認できない場合は `/opt/agent2api/.before-update-*` に復旧ファイルを残して失敗を通知し、データベースは自動で巻き戻しません。
 
@@ -148,10 +150,22 @@ http://<サーバーIP>:3065/
 | `AGENT2API_PROXY_API_KEY` | ゲートウェイキーを 1 本事前設定し、「パネルで最初の 1 本を作る」手順を省略 |
 | `AGENT2API_PROXY_HOME` | データディレクトリ |
 | `AGENT2API_HOST` / `AGENT2API_PROXY_PORT` | リッスンアドレス（既定 `0.0.0.0`）/ ポート（既定 `3065`） |
+| `AGENT2API_TLS_CERT` / `AGENT2API_TLS_KEY` | PEM 形式の証明書チェーンと暗号化されていない秘密鍵のパス。両方を指定するとゲートウェイとパネルでポートを変えずに HTTPS を使用します。両方空なら HTTP のままです。片方だけの指定や読み込み失敗時は起動しません。 |
+| `AGENT2API_TRUSTED_PROXIES` | 信頼するリバースプロキシの IP/CIDR 許可リスト（カンマ区切り、例: `127.0.0.1/32,10.0.0.0/8`）。未設定時は転送ヘッダーを一切信頼せず、直接接続先が一致した場合のみ `X-Forwarded-For` を右から順に辿って実クライアント IP を取得 |
+| `AGENT2API_GATEWAY_MAX_BODY_BYTES` | 推論リクエスト本文の上限（バイト単位の正整数、既定は無制限）。超過時は HTTP 413。 |
 | `AGENT2API_PANEL_PORT` | パネルを別ポートに分離: 管理プレーンがそのポートで待ち受け、メインポートは `/v1/*` のみを提供 |
 | `AGENT2API_ALLOW_NO_KEY` | `1` で fail-closed を無効化（純粋な内部ネットワーク限定） |
 | `AGENT2API_LOG_FILE` | ログファイルのパス。既定は `{データディレクトリ}/logs/server.log` |
 | `AGENT2API_VERBOSE` | `1` で debug ログを有効化 |
+| `AGENT2API_BUN_PATH` | サードパーティ互換スクリプトプラグイン用のローカル Bun 実行ファイル絶対パス（1.2.0 以上）。UI 設定より優先 |
+| `AGENT2API_AGY_MAX_POOLED_PROCS` | Antigravity `agy acp` アイドルプロセスプールの上限（既定 `4`、範囲 0〜64；`0` で使用後に即終了） |
+| `AGENT2API_AGY_IDLE_TTL_SECS` | Antigravity `agy acp` アイドルプロセスのタイムアウト回収時間（秒、既定 `180`、範囲 10〜3600） |
+
+**HTTPS**
+
+- 有効にすると元のポートは HTTPS 専用になり、HTTP 接続はリダイレクトされずに切断されます。ブラウザーのブックマーク、AI クライアント、モバイルアプリの `http://` を `https://` に変更してください。ローカルの Agent が `https://127.0.0.1` を使う場合、クライアントが信頼し、この IP を含む証明書が必要です。
+- サーバーは 30 秒ごとにファイルを確認します。Unix では `SIGHUP` で即時確認できます。証明書と秘密鍵が一致したときだけ新しい接続に適用します。失敗時は以前の証明書を保持して再試行し、既存の接続には影響しません。Docker では更新時のファイルの置き換えが反映されるよう、証明書ディレクトリ全体を読み取り専用でマウントしてください（例 `./certs:/tls:ro`）。
+- Linux では、`install.sh` は既定で現在のログインユーザーとして systemd サービスを実行します。サービスが Certbot の `/etc/letsencrypt/live` または `archive` を読めない場合、更新のたびに証明書チェーンと秘密鍵をサービスが読み取れる専用ディレクトリ（例 `/etc/agent2api/tls`）に配置し、秘密鍵の読み取り権限を制限してください。`SIGHUP` を処理するのは HTTPS 有効時のみです。HTTP モードでは既定でプロセスが終了します。
 
 Linux では `/etc/agent2api/agent2api.env` に、Windows ではサービスのレジストリキー `HKLM\SYSTEM\CurrentControlSet\Services\Agent2API\Environment` に記述します（`install-service.ps1` が基本項目を書き込み、再実行時は既存の設定を保持し、引数で明示した項目だけを変更します）。
 
@@ -192,11 +206,17 @@ services:
 | `AGENT2API_ADMIN_USER` + `AGENT2API_ADMIN_PASSWORD` | 管理者アカウントとパスワードを事前設定（パスワードは平文で指定、起動時に自動でハッシュ化）。未設定ならパネルで登録 |
 | `AGENT2API_PANEL_PORT` | パネルを別ポートに分離: 設定するとパネル（UI + `/api/*`）がそのポートだけで待ち受け、公開側はメインポートのみをマッピングして管理面を内部に留められます（パネルポートはループバックに束縛。`127.0.0.1:3066:3066` のように記述） |
 | `AGENT2API_HOST` / `AGENT2API_PROXY_PORT` | リッスンアドレス（既定 `0.0.0.0`）/ ポート（既定 `3065`） |
+| `AGENT2API_TLS_CERT` / `AGENT2API_TLS_KEY` | PEM 形式の証明書チェーンと暗号化されていない秘密鍵のパス。両方を指定するとゲートウェイとパネルでポートを変えずに HTTPS を使用します。両方空なら HTTP のままです。片方だけの指定や読み込み失敗時は起動しません。 |
+| `AGENT2API_TRUSTED_PROXIES` | 信頼するリバースプロキシの IP/CIDR 許可リスト（カンマ区切り、例: `127.0.0.1/32,10.0.0.0/8`）。未設定時は転送ヘッダーを一切信頼せず、直接接続先が一致した場合のみ `X-Forwarded-For` を右から順に辿って実クライアント IP を取得 |
+| `AGENT2API_GATEWAY_MAX_BODY_BYTES` | 推論リクエスト本文の上限（バイト単位の正整数、既定は無制限）。超過時は HTTP 413。 |
 | `AGENT2API_ALLOW_NO_KEY` | `1` で fail-closed を無効化（キー未設定でも `/v1` を許可。純粋な内部ネットワーク限定） |
 | `AGENT2API_CAPTCHA_ENABLED` | ログインページの人間確認ウィジェット: 既定 `1`（有効）、`0` で無効 |
+| `TZ` | コンテナのプロセス時刻帯（既定 `Asia/Shanghai`）。レポート／リクエストログの日次区切り、アカウントのウォームアップ、クレジット日報、Key 利用量・レート制限の期間、ログ保持の日次処理がすべてこれに従います。中国以外では `UTC` などを明示してください。変更するとこれらの日次境界がずれます（アップグレード時の挙動変更） |
 | `AGENT2API_SELF_UPDATE` | コンテナ内の更新入口: 既定 `1`（有効。パネルから「ダウンロードして更新」可能）。`0` で無効化し手動更新のみに |
 | `AGENT2API_IMAGE_CACHE_MB` | 生成画像のダウンロード用メモリキャッシュ上限（MiB、既定 `128`、範囲 8〜4096）。不正 / 範囲外は既定値にフォールバック |
 | `AGENT2API_IMAGE_COMPRESS_CACHE_MB` | セッション画像の圧縮結果メモリキャッシュ上限（MiB、既定 `128`、範囲 8〜4096、扱いは同じ） |
+| `AGENT2API_AGY_MAX_POOLED_PROCS` | Antigravity `agy acp` アイドルプロセスプールの上限（既定 `4`、範囲 0〜64；`0` で使用後に即終了） |
+| `AGENT2API_AGY_IDLE_TTL_SECS` | Antigravity `agy acp` アイドルプロセスのタイムアウト回収時間（秒、既定 `180`、範囲 10〜3600） |
 
 ソフトウェアとプラグインの更新確認・パッケージ取得は、[Agent2API 公式サイト](https://agent2api.dev/downloads) のみを使用します。独自の更新元や GitHub 高速化サービスは使用できず、GitHub トークンも不要です。公式サイトへの接続用プロキシは「更新設定」で選択できます。
 
@@ -267,6 +287,49 @@ print(resp.choices[0].message.content)
 
 デスクトップのインストールパッケージには Web パネルの `ui/` が含まれています。「Web 管理パネルも公開する」を有効にすると、ゲートウェイに接続できる端末のブラウザーからログインして管理できます。アクセス範囲はゲートウェイと同じです。無効にすると Web 画面の配信だけを停止し、API 転送と本機での管理には影響しません。**デスクトップウィンドウは独立したローカルセッションを使い、追加の Web ログインは不要です**。ブラウザーからのアクセスには管理者ログインが必要です。
 
+### リバースプロキシ（Nginx）
+
+Nginx 経由でパネルやゲートウェイを公開する場合は、`proxy_read_timeout` を延ばすだけでなく以下にも注意してください:
+
+- **パネルのリアルタイム通知（`/api/panel/events`）ではバッファリングと gzip 圧縮を無効化**: サーバーは 15 秒ごとにハートビートを送信し、`X-Accel-Buffering: no` と `Cache-Control: no-cache, no-store, no-transform` を返していますが、Nginx で `gzip on` が有効（または前段の CDN / プロキシが応答をバッファリング・圧縮している）と小さな SSE チャンクが溜まり、フロントエンド側がタイムアウトして再接続を繰り返します。
+- **`/health` をそのまま転送する**: パネルは定期的に `/health` の JSON 応答を確認します。リバースプロキシが `/health` を遮断・書き換え・未転送にしていると、上部に接続エラーのバナーが繰り返し表示されます。ポート分離構成（`AGENT2API_PANEL_PORT` を設定）でもパネル側ポートで `/health` を提供します（`3.6.3` 以前ではパネル側ポートに `/health` がなかったため、旧バージョンではパネル用リバースプロキシで `location = /health` のみゲートウェイ側ポートへ転送してください）。
+- **実クライアント IP の引き継ぎ（必要時のみ有効化）**: 偽装防止のため既定では直接接続元の IP のみを使用し、`X-Forwarded-For` 等は信頼しません。Nginx 等のリバースプロキシ配下では、ゲートウェイプロセスに `AGENT2API_TRUSTED_PROXIES` を設定してください（例: 同一ホストなら `127.0.0.1/32`、Docker 等はプロキシの IP/CIDR。多段プロキシは許可リストに従い右から剥離し、`X-Real-IP` 単独では参照しません）。管理下のプロキシのみを追加してください。
+
+設定例:
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:3065;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $http_connection;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+}
+
+# パネル SSE ストリーム: ハートビート滞留を防ぐためバッファリングと gzip を無効化
+location = /api/panel/events {
+    proxy_pass http://127.0.0.1:3065;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_buffering off;
+    proxy_cache off;
+    gzip off;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+}
+```
+
+> Nginx の前段に CDN・WAF・別のリバースプロキシがある場合も、`/api/panel/events`（および `/v1/` のストリーミングエンドポイント）でバッファリングと圧縮を無効化してください。
+
 ## モバイル
 
 モバイルには 3 つの形態があります。用途で選んでください:
@@ -310,7 +373,7 @@ print(resp.choices[0].message.content)
 
 **APK の既知の制限**:
 
-- プロトコルを書かない場合は `http://` の LAN アドレスに平文で接続します。リスクは「同一 LAN 内で盗聴可能」で、ゲートウェイ自体は管理者ログインを要求します。解消したい場合はゲートウェイに TLS を設定し（リバースプロキシやトンネルでも可）、App に `https://` アドレスを入力してください — プロトコルはそのまま保持され、証明書が無効なら疎通確認が即座に失敗します。
+- プロトコルを書かない場合は `http://` の LAN アドレスに平文で接続します。リスクは「同一 LAN 内で盗聴可能」で、ゲートウェイ自体は管理者ログインを要求します。解消したい場合はゲートウェイに TLS を設定し（ネイティブ HTTPS、リバースプロキシ、トンネルに対応）、App に `https://` アドレスを入力してください — プロトコルはそのまま保持され、証明書が無効なら疎通確認が即座に失敗します。
 - UI は APK のバージョンに従い、ゲートウェイの更新には追随しません。ゲートウェイ更新で新しい画面が増えた場合、それを見るには新しい APK が必要です（データの変化は影響を受けません）。
 
 ### IPA のインストール（iOS）

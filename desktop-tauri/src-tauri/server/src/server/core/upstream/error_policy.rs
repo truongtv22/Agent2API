@@ -7,7 +7,7 @@ use crate::server::logging;
 
 #[path = "error_policy_evidence.rs"]
 mod evidence;
-pub(super) use evidence::{detail, gateway_class};
+pub(super) use evidence::{detail, gateway_class, reset as reset_from_body};
 
 #[derive(Clone, Debug)]
 pub(crate) struct ErrorDecision {
@@ -43,7 +43,11 @@ impl ErrorDecision {
         Some(rule)
     }
     pub fn retry_delay(&self, suggested: u64) -> u64 {
-        let required = self.reset_at.map(|at| at.saturating_sub(logging::now_ms()).max(0) as u64).unwrap_or(0);
+        let required = if self.rule.cooldown == CooldownMode::None {
+            0
+        } else {
+            self.reset_at.map(|at| at.saturating_sub(logging::now_ms()).max(0) as u64).unwrap_or(0)
+        };
         self.interval_ms.max(suggested).max(required)
     }
 }
@@ -78,8 +82,20 @@ pub(crate) fn decide_with_declared(snapshot: &config::ErrorPolicySnapshot, decla
     let classified_specific = classified.is_some_and(|item| {
         !item.codes.is_empty() && !matches!(item.kind, ErrorKind::RateLimit | ErrorKind::Quota | ErrorKind::Unknown)
     });
+    let is_request_shape_code = codes.iter().any(|cand| {
+        matches!(
+            cand.as_str(),
+            "context_length_exceeded"
+                | "payload_too_large"
+                | "invalid_prompt"
+                | "context_window_exceeded"
+                | "model_context_window_exceeded"
+        )
+    });
+    let balance_fallback_candidate = matches!(kind, ErrorKind::RateLimit | ErrorKind::Quota | ErrorKind::Unknown)
+        || (kind == ErrorKind::BadRequest && status == 400 && !is_request_shape_code);
     if !local && !classified_specific
-        && matches!(kind, ErrorKind::RateLimit | ErrorKind::Quota | ErrorKind::Unknown)
+        && balance_fallback_candidate
         && evidence::balance_message_signal(body, class)
     {
         kind = ErrorKind::Balance;
@@ -88,7 +104,7 @@ pub(crate) fn decide_with_declared(snapshot: &config::ErrorPolicySnapshot, decla
     let rule = resolved.clone();
     let upstream_scope = evidence::scope(body);
     let mut scope = match (rule.scope, upstream_scope) {
-        (_, CooldownScope::Provider) => CooldownScope::Provider,
+        // 上游正文最多把影响扩大到账号（见 evidence::scope）；提供商级只由规则自己指定
         (CooldownScope::Auto | CooldownScope::Model, CooldownScope::Account) => CooldownScope::Account,
         (CooldownScope::Auto, _) => {
             if upstream_scope == CooldownScope::Model {
@@ -123,8 +139,12 @@ pub(crate) fn decide_with_declared(snapshot: &config::ErrorPolicySnapshot, decla
         }
     }
     let exception = rule_source != RuleSource::Global;
+    let interval_ms = rule
+        .interval_seconds
+        .unwrap_or(settings.interval_seconds)
+        .saturating_mul(1000);
     ErrorDecision { rule, rule_source, kind, action, scope, reset_at, hard_stop, exception, model: model.to_string(),
-        interval_ms: settings.interval_seconds.saturating_mul(1000), floor_ms: if matches!(kind, ErrorKind::RateLimit | ErrorKind::Quota) {
+        interval_ms, floor_ms: if matches!(kind, ErrorKind::RateLimit | ErrorKind::Quota) {
             settings.cooldown_floor_seconds.saturating_mul(1000)
         } else { 0 } }
 }

@@ -113,7 +113,7 @@ fn env_port(name: &str) -> Option<u16> {
 
 /// 管理 API 的响应信封：`{ success, data, error }`。
 /// 解析失败时保留原文，便于把上游的真实报错透给用户。
-fn unwrap_envelope(text: &str, status: u16) -> Result<Value, String> {
+pub(crate) fn unwrap_envelope(text: &str, status: u16) -> Result<Value, String> {
     let payload: Value = match serde_json::from_str(text) {
         Ok(value) => value,
         // 非 JSON：直接把原文当错误说明（例如反向代理返回的 HTML 错误页）
@@ -193,6 +193,7 @@ pub(crate) fn local_client() -> Result<&'static reqwest::Client, String> {
         .get_or_init(|| {
             reqwest::Client::builder()
                 .no_proxy()
+                .no_gzip()
                 .build()
                 .map_err(|error| format!("创建 HTTP 客户端失败: {error}"))
         })
@@ -201,10 +202,13 @@ pub(crate) fn local_client() -> Result<&'static reqwest::Client, String> {
 }
 
 fn management_timeout(path: &str, timeout_ms: u64) -> Duration {
-    if path.split('?').next() != Some("/api/accounts/usage") {
-        return Duration::from_millis(timeout_ms);
+    match path.split('?').next() {
+        Some("/api/accounts/usage") => Duration::from_secs(195),
+        Some("/api/session/login/callback") => {
+            Duration::from_secs(130).max(Duration::from_millis(timeout_ms))
+        }
+        _ => Duration::from_millis(timeout_ms),
     }
-    Duration::from_secs(195)
 }
 
 fn request_builder_with_timeout(
@@ -251,9 +255,20 @@ pub async fn call_with_api_key(method: &str, path: &str, body: Option<&Value>, a
     if path != "/api/models/test" {
         return Err("显式 API Key 仅用于模型测试".to_string());
     }
+    // 后端默认 180 秒，允许在 10..=600 秒内由弹窗自定义；壳层额外留 15 秒缓冲避免被提前截断。
+    let requested_secs = body
+        .and_then(|value| value.get("timeout_secs"))
+        .and_then(|raw| {
+            raw.as_u64()
+                .or_else(|| raw.as_i64().and_then(|v| (v >= 0).then_some(v as u64)))
+                .or_else(|| raw.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        })
+        .unwrap_or(180)
+        .clamp(10, 600);
+    let model_test_timeout_ms = (requested_secs + 15) * 1000;
     crate::startup::wait().await?;
     let send = || async {
-        let mut request = request_builder_with_timeout(method, path, body, REQUEST_TIMEOUT_MS)?.build()
+        let mut request = request_builder_with_timeout(method, path, body, model_test_timeout_ms)?.build()
             .map_err(|error| format!("构造模型测试请求失败: {error}"))?;
         let key = reqwest::header::HeaderValue::from_str(api_key)
             .map_err(|_| "API Key 包含无效的请求头字符".to_string())?;

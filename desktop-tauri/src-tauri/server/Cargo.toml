@@ -1,6 +1,6 @@
 [package]
 name = "agent2api-server"
-version = "3.6.1-beta.1"
+version = "3.7.2"
 description = "Agent2API 网关本体 — AI 路由网关与 Agent 客户端接管（桌面端与 headless 服务器共用）"
 authors = ["Agent2API"]
 edition = "2021"
@@ -71,16 +71,25 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"
 # 不要改这一行 —— 那会让干净 clone 的构建依赖某个人的磁盘布局。
 agent2api-provider-protocol = { git = "https://github.com/ProvidersPlugin/Agent2Providers", tag = "v3.4.0" }
 # LTS 安全补丁；不链接 WASI，不向插件暴露文件、进程或环境变量。
-wasmtime = { version = "36.0.19", default-features = false, features = ["async", "cache", "cranelift", "pooling-allocator", "runtime", "std"] }
+# `pulley` 供 ARM64 Linux 在老内核或受限容器不支持 `membarrier` 时自动回退解释执行（Issue #767）。
+wasmtime = { version = "36.0.19", default-features = false, features = ["async", "cache", "cranelift", "pooling-allocator", "pulley", "runtime", "std"] }
 sysinfo = { version = "=0.37.2", default-features = false, features = ["system"] }
 # Qoder 国际版签到的 UMID 组件安装（providers/qoder/risk.rs）：官方 qodercli
 # npm 包是 .tgz（gzip + tar），解出内嵌的 runtime-info 二进制。flate2 已在
 # 依赖树里（image 拉的），声明出来直接复用；tar 解析手写（几十行，见 risk.rs）
 flate2 = "1"
+# 模型指纹检测参考库（core/fingerprint/store.rs）：解压 lmfpd-data 的 .zst 分片。
+# zstd 0.13 已在 Cargo.lock 里（wasmtime 依赖链），此处直接复用不引入新传递依赖。
+zstd = { version = "0.13", default-features = false }
 # npm 插件包使用 tar.gz；不执行安装脚本。
 tar = "0.4"
 url = "2"
-axum = { version = "0.8", features = ["multipart"] }
+# `ws`：`/v1/responses` 的 WebSocket 入口（Responses API 的 WS 传输，
+# 见 api::responses_ws）。只是入站 upgrade 需要的 feature，
+# 出站 wss（MonkeyCode）仍走 tokio-tungstenite。
+axum = { version = "0.8", features = ["multipart", "ws"] }
+# 视觉分析通过 oneshot 在进程内调用网关，复用正常请求中间件。
+tower = { version = "0.5", features = ["util"] }
 # 出站请求：rustls（纯 Rust，不依赖系统 openssl）+ socks5 出网代理。
 # `system-proxy` 打开 hyper-util 的系统代理匹配器（Windows / macOS 系统设置 +
 # 环境变量）：只有「跟随系统代理」那条出口（`egress::client_for_system_proxy`，
@@ -96,6 +105,8 @@ hyper-util = { version = "0.1.20", features = ["client-proxy", "client-proxy-sys
 # 的 Mozilla 根集，只是两家依赖锁在 0.26 / 1.x 两个版本上，属同一套数据，
 # 不是第二套 TLS 栈；刻意不用 native-roots，免得再拉平台证书库那一串依赖）。
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+# 入站 HTTPS 和出站请求共用 rustls / ring。
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 # 解析 DSH 等代理客户端的 YAML 配置。
 serde_yaml = "0.9"
 # DSH 的 Cordis 配置含序列、注释和 !!js 标签，编辑时保留未触及的语法树。
@@ -190,6 +201,7 @@ windows = { version = "0.61", features = [
     # 枚举注册表卸载项定位客户端安装目录
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
+    "Win32_System_SystemInformation",
 ] }
 # Windows 服务形态（bin/service.rs）：`--service` 参数下把进程交给 SCM
 # （StartServiceCtrlDispatcherW + 控制事件回调 + 状态上报）。
@@ -236,9 +248,6 @@ tikv-jemallocator = "0.7"
 libc = "0.2"
 
 [dev-dependencies]
-# 路由级测试用 `ServiceExt::oneshot` 直接打 Router（不占端口、不跑 serve），
-# 见 `server/http.rs` 的 CORS 用例。util 是 oneshot 所在的那个 feature。
-tower = { version = "0.5", features = ["util"] }
 # 尺寸墙探针要给同一个请求体做 gzip 对照（`codearts/chat.rs` 的 size_wall 用例）。
 # 只在测试目标里链，不进 release 产物；锁文件里本来就有这个包，没有新增解析结果。
 flate2 = "1"

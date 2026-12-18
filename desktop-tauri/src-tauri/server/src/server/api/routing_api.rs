@@ -83,6 +83,22 @@ pub async fn put_routing(State(_state): State<ServerState>, body: Bytes) -> Resp
         }
         patch.sticky = Some(config::StickyMode::from_id(text));
     }
+    if let Some(value) = object.get(config::KEY_ROUTING_PRIORITY) {
+        let Some(text) = value.as_str() else {
+            return errors::management_error(400, "priority 必须是字符串");
+        };
+        let known = [
+            config::ROUTING_PRIORITY_STICKY,
+            config::ROUTING_PRIORITY_CONSUMPTION,
+        ];
+        if !known.contains(&text) {
+            return errors::management_error(
+                400,
+                format!("未知的生效优先级「{text}」（只支持 {}）", known.join(" / ")),
+            );
+        }
+        patch.priority = Some(config::RoutingPriority::from_id(text));
+    }
     let bool_field = |key: &str| -> Result<Option<bool>, Response> {
         match object.get(key) {
             None => Ok(None),
@@ -102,9 +118,14 @@ pub async fn put_routing(State(_state): State<ServerState>, body: Bytes) -> Resp
         Ok(value) => value,
         Err(response) => return response,
     };
+    let provider_prefixed_models = match bool_field(config::KEY_ROUTING_PROVIDER_PREFIXED_MODELS) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
     patch.failover_backoff = failover_backoff;
     patch.sink = sink;
     patch.breaker_enabled = breaker_enabled;
+    patch.provider_prefixed_models = provider_prefixed_models;
     let int_field = |key: &str, min: i64, max: i64| -> Result<Option<i64>, Response> {
         match object.get(key) {
             None => Ok(None),
@@ -155,12 +176,14 @@ pub(crate) fn routing_json(settings: RoutingSettings) -> Value {
     json!({
         config::KEY_ROUTING_STRATEGY: settings.strategy.as_str(),
         config::KEY_ROUTING_STICKY: settings.sticky.as_str(),
+        config::KEY_ROUTING_PRIORITY: settings.priority.as_str(),
         config::KEY_ROUTING_FAILOVER_BACKOFF: settings.failover_backoff,
         config::KEY_ROUTING_SINK: settings.sink,
         config::KEY_ROUTING_BREAKER_ENABLED: settings.breaker_enabled,
         config::KEY_ROUTING_BREAKER_THRESHOLD: settings.breaker_threshold,
         config::KEY_ROUTING_BREAKER_TIMEOUT: settings.breaker_timeout_seconds,
         config::KEY_ROUTING_BREAKER_SUCCESS: settings.breaker_success_threshold,
+        config::KEY_ROUTING_PROVIDER_PREFIXED_MODELS: settings.provider_prefixed_models,
     })
 }
 
@@ -174,7 +197,10 @@ pub async fn get_routing_queue(
         .map(|value| value.trim())
         .filter(|value| !value.is_empty())
         .map(str::to_string);
-    ok_json(queue_json(&state, model))
+    match tokio::task::spawn_blocking(move || queue_json(&state, model)).await {
+        Ok(value) => ok_json(value),
+        Err(error) => errors::management_error(500, format!("读取候选队列失败: {error}")),
+    }
 }
 
 pub(crate) fn queue_json(state: &ServerState, model: Option<String>) -> Value {
@@ -218,10 +244,11 @@ pub(crate) fn queue_for_accounts(state: &ServerState, model: Option<String>, acc
     // 原因写明是限制器而不是限流 —— 两回事）
     let facts = crate::server::core::limiter::sources::facts();
     let limiter_counts = crate::server::core::limiter::counter::facts();
+    let mut free_cache = crate::server::core::limiter::evaluate::FreeModelCache::default();
     let limiter_blocked: HashSet<String> = scoped
         .iter()
-        .filter(|account| crate::server::core::limiter::evaluate::blocked(
-            account, &keys.for_account(account), &facts, &limiter_counts, now,
+        .filter(|account| crate::server::core::limiter::evaluate::blocked_cached(
+            account, &keys.for_account(account), &facts, &limiter_counts, now, &mut free_cache,
         ))
         .filter_map(|account| routing::account_id(account).map(str::to_string))
         .collect();
@@ -230,6 +257,7 @@ pub(crate) fn queue_for_accounts(state: &ServerState, model: Option<String>, acc
     // 任何会话的计时，也不该消耗下一次轮转。家内轮询的各家游标同理，所以
     // 两种轮转策略都传 `None`：面板看到的是「各家都从第 0 位起」的静态序。
     let (sunk, resting, open) = state.upstream().route_queue_facts_for(&scoped, &keys, now);
+    let rpm_used = state.upstream().rate_limiter().used_snapshot();
     let meta = routing::PlanMeta {
         strategy: settings.strategy,
         sunk: &sunk,
@@ -239,6 +267,8 @@ pub(crate) fn queue_for_accounts(state: &ServerState, model: Option<String>, acc
         cursor: None,
         provider_cursors: None,
         sticky_account: None,
+        sticky_beats_order: settings.priority.sticky_beats_order(),
+        rpm_used: Some(&rpm_used),
     };
     let plan = routing::plan_route(&scoped, &keys, &counts, &[], now, &meta);
     let entry_json = |entry: &routing::PlanEntry| {
@@ -256,6 +286,7 @@ pub(crate) fn queue_for_accounts(state: &ServerState, model: Option<String>, acc
     json!({
         "strategy": settings.strategy.as_str(),
         "sticky": settings.sticky.as_str(),
+        "priority": settings.priority.as_str(),
         "model": model.clone().map(Value::String).unwrap_or(Value::Null),
         "modelKnown": model.as_ref().map(|_| !providers.is_empty()),
         "lastRequestModel": snapshot.last_request_model(),

@@ -124,6 +124,52 @@ async fn forward_chat(
 
 // ─── POST /v1/responses ─────────────────────────────────────
 
+/// 单轮内部调用的取消句柄（供 `responses_ws` 在客户端断线时主动叫停上游）。
+///
+/// 同时记录 `request_id` 与对应的 `CancelToken`：
+///   - 响应流已交接给下游时，按 `request_id` 触发全局取消并直接置位令牌，
+///     立即唤醒 `CancellableStream` 与后台上游任务；
+///   - 响应尚未产出前断线时，调用方先丢弃 handler future（让 `DisconnectGuard`
+///     按「客户端断开连接」正确落账），再置位令牌确保派生的后台任务同步停止。
+pub(super) struct TurnCancelHandle {
+    state: std::sync::Mutex<(bool, Option<String>, Option<Arc<cancellation::CancelToken>>)>,
+}
+
+impl TurnCancelHandle {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: std::sync::Mutex::new((false, None, None)),
+        })
+    }
+
+    fn bind(&self, request_id: String, token: Arc<cancellation::CancelToken>) {
+        let already_cancelled = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.1 = Some(request_id.clone());
+            guard.2 = Some(token.clone());
+            guard.0
+        };
+        if already_cancelled {
+            let _ = cancellation::cancel(&request_id);
+            token.cancel();
+        }
+    }
+
+    pub(super) fn cancel(&self) {
+        let (request_id, token) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.0 = true;
+            (guard.1.clone(), guard.2.clone())
+        };
+        if let Some(id) = request_id {
+            let _ = cancellation::cancel(&id);
+        }
+        if let Some(token) = token {
+            token.cancel();
+        }
+    }
+}
+
 /// POST /v1/responses
 pub async fn responses_endpoint(
     State(state): State<ServerState>,
@@ -134,12 +180,50 @@ pub async fn responses_endpoint(
     key_scope: Option<Extension<KeyScope>>,
     key_identity: Option<Extension<crate::server::request_stats::ApiKeyIdentity>>,
     key_source: Option<Extension<Arc<crate::server::config::model_key_source::Source>>>,
+    client_ip: Option<Extension<crate::server::request_stats::RequestClientIp>>,
     body: Bytes,
+) -> Response {
+    responses_endpoint_inner(state, headers, key_scope, key_identity, key_source, client_ip, body, None).await
+}
+
+/// 供 `responses_ws` 复用的可取消入口：在登记取消令牌时同步绑定给调用方。
+pub(super) async fn responses_endpoint_cancellable(
+    state: ServerState,
+    headers: HeaderMap,
+    key_scope: Option<Extension<KeyScope>>,
+    key_identity: Option<Extension<crate::server::request_stats::ApiKeyIdentity>>,
+    key_source: Option<Extension<Arc<crate::server::config::model_key_source::Source>>>,
+    client_ip: Option<Extension<crate::server::request_stats::RequestClientIp>>,
+    body: Bytes,
+    cancel_handle: Arc<TurnCancelHandle>,
+) -> Response {
+    responses_endpoint_inner(
+        state,
+        headers,
+        key_scope,
+        key_identity,
+        key_source,
+        client_ip,
+        body,
+        Some(cancel_handle),
+    )
+    .await
+}
+
+async fn responses_endpoint_inner(
+    state: ServerState,
+    headers: HeaderMap,
+    key_scope: Option<Extension<KeyScope>>,
+    key_identity: Option<Extension<crate::server::request_stats::ApiKeyIdentity>>,
+    key_source: Option<Extension<Arc<crate::server::config::model_key_source::Source>>>,
+    client_ip: Option<Extension<crate::server::request_stats::RequestClientIp>>,
+    body: Bytes,
+    cancel_handle: Option<Arc<TurnCancelHandle>>,
 ) -> Response {
     let scope = key_scope.map(|Extension(scope)| scope);
     let started_at = logging::now_ms();
     // 请求来源客户端（UA 识别，见 `core::client`）：早失败路径与收尾记账共用
-    let source = pipeline::request_source(&headers, key_identity);
+    let source = pipeline::request_source(&headers, key_identity, client_ip);
     // 协议兼容只看严格客户端识别，不跟随报表规则或来源声明。
     let reasoning_collapse = source.behavior_client == crate::server::core::client::CLIENT_CODEX
         && config::third_party_reasoning_collapse();
@@ -175,11 +259,14 @@ pub async fn responses_endpoint(
             return error.payload_response();
         }
     };
-    if !chat_body
+    // 空数组同样不是可用的对话：`messages_from_input` 在既无 instructions
+    // 也无 input 时返回空表，放过去只会让上游用自家文案拒绝 —— 实测豆包
+    // 通道回的是「messages 必须包含消息」，客户端看到的是提供商内部表述。
+    let has_messages = chat_body
         .get("messages")
-        .map(Value::is_array)
-        .unwrap_or(false)
-    {
+        .and_then(Value::as_array)
+        .is_some_and(|messages| !messages.is_empty());
+    if !has_messages {
         let error = GatewayError::bad_request("input 必须能转换成对话消息");
         record_early_failure(&state, started_at, "", &client_reasoning, "responses", &source, &error);
         return error.payload_response();
@@ -214,6 +301,7 @@ pub async fn responses_endpoint(
     // telemetry 在这里创建（不再由 forward_chat 代建）：进行中行要在
     // 转发开始前插入，见下方 record_started。
     let telemetry = Arc::new(RequestTelemetry::with_model_key(key_source.map(|Extension(source)| source)));
+    telemetry.note_downstream_request_id(&headers);
     let client_model = pipeline::model_field_text(&raw);
     telemetry.capture_prompt_request(&source, &client_model);
     // 「进行中」行（与 /v1/chat/completions 同一处时点：模型解析成功、
@@ -241,10 +329,13 @@ pub async fn responses_endpoint(
     // 与同一套语义：登记后详情页可终止这条请求；handler 被 axum 取消时
     // 由守卫的 Drop 补 408 终态。三条出口见下面的 complete / handoff）
     if let Some(token) = cancellation::register(&telemetry_id) {
+        if let Some(handle) = cancel_handle.as_ref() {
+            handle.bind(telemetry_id.clone(), token.clone());
+        }
         telemetry.set_cancel_token(token);
     }
     let mut guard = DisconnectGuard::new(state.request_stats(), telemetry.clone(), started_at);
-    let outcome = forward_chat(
+    let outcome = Box::pin(forward_chat(
         &state,
         chat_body,
         native,
@@ -253,7 +344,7 @@ pub async fn responses_endpoint(
         dedupe_key,
         scope,
         telemetry.clone(),
-    )
+    ))
     .await;
     let context = RecordContext {
         stats: state.request_stats(),
@@ -272,6 +363,7 @@ pub async fn responses_endpoint(
         raw_response: None,
         // 真实流量：不是模型测试（见 `RecordContext::is_test`）
         is_test: false,
+        is_stream: stream,
         // 来源客户端：入口判好带进来（见 `RecordContext::client`）
         source: source.clone(),
     };
@@ -300,7 +392,10 @@ pub async fn responses_endpoint(
                     source,
                     context,
                     pipeline::terminal::RESPONSES,
-                    move |chunk| machine.push(chunk),
+                    move |input| match input {
+                        pipeline::TransformInput::Chunk(chunk) => machine.push(chunk),
+                        pipeline::TransformInput::Eof => machine.finish(),
+                    },
                 );
                 // 收尾移交给响应流（守卫不再兜底；令牌保持登记到流结束）
                 guard.handoff();
@@ -308,7 +403,7 @@ pub async fn responses_endpoint(
             }
             // 下游要非流式：内部收流，聚合成本协议的 JSON
             let mut collector = responses::ResponsesCollector::new();
-            let received = collect_stream(source, &mut |chunk| collector.push(chunk)).await;
+            let received = collect_stream(source, &context.telemetry, &mut |chunk| collector.push(chunk)).await;
             collector.finish();
             let body = collector.into_response(&model, &request, reasoning_collapse && received);
             // 响应正文在记账前定稿（完整 JSON 文本；序列化失败或调试模式
@@ -338,6 +433,14 @@ pub async fn responses_endpoint(
             pipeline::record_entry(&context, None);
             // 记账已完成：解除断线兜底并注销取消令牌
             guard.complete();
+            // 下游要流式（WS 入口恒为 true）：把聚合体补成 SSE 事件序列。
+            // 直接回 JSON 的话，WS 层只看到 200 + application/json，无法区分
+            // 「成功但没流」和「错误响应」，整轮结果与历史都会丢。
+            if stream {
+                let frames = responses::completion_events(&response);
+                let body = futures::stream::iter(frames.into_iter().map(Ok::<_, std::io::Error>));
+                return sse_response(StatusCode::OK, Box::new(body));
+            }
             json_response(response)
         }
         Err(error) => {
@@ -373,17 +476,78 @@ pub async fn messages_endpoint(
     key_scope: Option<Extension<KeyScope>>,
     key_identity: Option<Extension<crate::server::request_stats::ApiKeyIdentity>>,
     key_source: Option<Extension<Arc<crate::server::config::model_key_source::Source>>>,
+    client_ip: Option<Extension<crate::server::request_stats::RequestClientIp>>,
     body: Bytes,
+) -> Response {
+    messages_endpoint_inner(state, headers, key_scope, key_identity, key_source, client_ip, body, false).await
+}
+
+/// POST /claude-desktop/v1/messages —— Claude Desktop 3P 专用入口：
+/// 先剥离 `[1m]` 后缀并无状态解码 `claude-*-a2a-<hex>x` 安全路由 ID，必要时为内置辅助角色做
+/// Key 权限内回退，其余协议翻译、选路、计费与记账完全复用 `/v1/messages`。
+pub(crate) async fn claude_desktop_messages_endpoint(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    key_scope: Option<Extension<KeyScope>>,
+    key_identity: Option<Extension<crate::server::request_stats::ApiKeyIdentity>>,
+    key_source: Option<Extension<Arc<crate::server::config::model_key_source::Source>>>,
+    client_ip: Option<Extension<crate::server::request_stats::RequestClientIp>>,
+    body: Bytes,
+) -> Response {
+    messages_endpoint_inner(state, headers, key_scope, key_identity, key_source, client_ip, body, true).await
+}
+
+async fn messages_endpoint_inner(
+    state: ServerState,
+    headers: HeaderMap,
+    key_scope: Option<Extension<KeyScope>>,
+    key_identity: Option<Extension<crate::server::request_stats::ApiKeyIdentity>>,
+    key_source: Option<Extension<Arc<crate::server::config::model_key_source::Source>>>,
+    client_ip: Option<Extension<crate::server::request_stats::RequestClientIp>>,
+    body: Bytes,
+    desktop_mode: bool,
 ) -> Response {
     let scope = key_scope.map(|Extension(scope)| scope);
     let started_at = logging::now_ms();
-    // 请求来源客户端（UA 识别，见 `core::client`）：早失败路径与收尾记账共用
-    let source = pipeline::request_source(&headers, key_identity);
-    let path = "/v1/messages";
-    let raw = match parse_object(&state, started_at, path, "anthropic", &body, &source) {
+    // 请求来源客户端（专用入口 / UA 识别，见 `core::client`）：早失败路径与收尾记账共用
+    let path = if desktop_mode { "/claude-desktop/v1/messages" } else { "/v1/messages" };
+    let source = pipeline::request_source_at(
+        &headers,
+        if desktop_mode { path } else { "" },
+        key_identity,
+        client_ip,
+    );
+    let mut raw = match parse_object(&state, started_at, path, "anthropic", &body, &source) {
         Ok(value) => value,
         Err(response) => return response,
     };
+    if desktop_mode {
+        let raw_model = pipeline::model_field_text(&raw);
+        if !raw_model.is_empty() {
+            let store = state.store().clone();
+            let scope_clone = scope.clone();
+            let raw_model_owned = raw_model.clone();
+            if let Ok((resolved, used_fallback)) = crate::server::core::blocking::run(move || {
+                crate::server::core::claude_desktop_models::normalize_desktop_request_model(
+                    &raw_model_owned,
+                    &store,
+                    scope_clone.as_ref(),
+                )
+            }).await {
+                if !resolved.is_empty() && resolved != raw_model {
+                    if let Some(obj) = raw.as_object_mut() {
+                        obj.insert("model".to_string(), Value::String(resolved.clone()));
+                    }
+                    if used_fallback {
+                        logging::verbose(
+                            "[ClaudeDesktop]",
+                            &format!("辅助模型 {raw_model} 未在当前目录中，已回退到 {resolved}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
     let stream = raw.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
     let compact_client = compact_routing::client_for_request(&source.behavior_client, &raw, RequestFormat::Anthropic);
@@ -433,6 +597,7 @@ pub async fn messages_endpoint(
     // telemetry 在这里创建（与 responses_endpoint 同理：进行中行要在
     // 转发开始前插入）
     let telemetry = Arc::new(RequestTelemetry::with_model_key(key_source.map(|Extension(source)| source)));
+    telemetry.note_downstream_request_id(&headers);
     let client_model = pipeline::model_field_text(&raw);
     telemetry.capture_prompt_request(&source, &client_model);
     // 流式 `message_start` 的输入锚点：上游 usage 要等流末尾那帧才到，先按
@@ -467,7 +632,7 @@ pub async fn messages_endpoint(
         telemetry.set_cancel_token(token);
     }
     let mut guard = DisconnectGuard::new(state.request_stats(), telemetry.clone(), started_at);
-    let outcome = forward_chat(
+    let outcome = Box::pin(forward_chat(
         &state,
         chat_body,
         native,
@@ -476,7 +641,7 @@ pub async fn messages_endpoint(
         dedupe_key,
         scope,
         telemetry.clone(),
-    )
+    ))
     .await;
     let context = RecordContext {
         stats: state.request_stats(),
@@ -495,6 +660,7 @@ pub async fn messages_endpoint(
         raw_response: None,
         // 真实流量：不是模型测试（见 `RecordContext::is_test`）
         is_test: false,
+        is_stream: stream,
         // 来源客户端：入口判好带进来（见 `RecordContext::client`）
         source: source.clone(),
     };
@@ -520,14 +686,17 @@ pub async fn messages_endpoint(
                     source,
                     context,
                     pipeline::terminal::ANTHROPIC,
-                    move |chunk| machine.push(chunk),
+                    move |input| match input {
+                        pipeline::TransformInput::Chunk(chunk) => machine.push(chunk),
+                        pipeline::TransformInput::Eof => machine.finish(),
+                    },
                 );
                 // 收尾移交给响应流（守卫不再兜底；令牌保持登记到流结束）
                 guard.handoff();
                 return sse_response(status, transformed);
             }
             let mut collector = anthropic::AnthropicCollector::new();
-            collect_stream(source, &mut |chunk| collector.push(chunk)).await;
+            collect_stream(source, &context.telemetry, &mut |chunk| collector.push(chunk)).await;
             collector.finish();
             let body = collector.into_response(&model);
             // 响应正文在记账前定稿（完整 JSON 文本；序列化失败或调试模式
@@ -571,21 +740,33 @@ pub async fn messages_endpoint(
 /// 把一条转发流收干（非流式聚合用）。
 ///
 /// 上游流已经过 `ReasoningCoalescer`，所以这里拿到的字节就是标准 Chat SSE。
-async fn collect_stream(
+pub(super) async fn collect_stream(
     mut source: Box<dyn futures::Stream<Item = Result<Bytes, std::io::Error>> + Send + Unpin>,
+    telemetry: &RequestTelemetry,
     sink: &mut impl FnMut(&[u8]),
 ) -> bool {
     use futures::StreamExt;
+    let mut timing = crate::server::core::upstream::stream_timing::StreamTimingTracker::new();
     while let Some(item) = source.next().await {
         match item {
-            Ok(chunk) => sink(&chunk),
+            Ok(chunk) => {
+                if !chunk.is_empty() {
+                    telemetry.note_transport_frame();
+                }
+                if let Some(at) = timing.feed(&chunk) {
+                    telemetry.note_first_content(at);
+                }
+                sink(&chunk);
+            }
             // 部分内容保留，但接收失败不能用于推断最终回答阶段。
             Err(error) => {
+                telemetry.commit_stream_timing(timing.finish());
                 logging::verbose("[Model]", &format!("聚合时上游中断: {error}"));
                 return false;
             }
         }
     }
+    telemetry.commit_stream_timing(timing.finish());
     true
 }
 

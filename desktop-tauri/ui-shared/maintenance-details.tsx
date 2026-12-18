@@ -46,6 +46,7 @@ function scopeColumnTitle(taskId: MaintenanceTaskId | undefined): string {
 
 function changeColumnTitle(taskId: MaintenanceTaskId | undefined): string {
   if (taskId === 'credentialMaintenance') return t('凭证变化')
+  if (taskId === 'accountWarmup') return t('预热结果')
   if (taskId === 'modelRefresh') return t('模型目录')
   return t('检查结果')
 }
@@ -144,17 +145,26 @@ export function MaintenanceDetailDialog({ detail, loading, error, busy, onReload
               <TableHead data-col='status'><span className='block truncate' title={t('结果')}>{t('结果')}</span></TableHead>
               <TableHead data-col='change'><span className='block truncate' title={changeColumnTitle(taskId)}>{changeColumnTitle(taskId)}</span></TableHead>
               <TableHead data-col='reason'><span className='block truncate' title={t('原因 / 说明')}>{t('原因 / 说明')}</span></TableHead>
-              <TableHead data-col='action' className='text-right'><span className='block truncate' title={t('操作')}>{t('操作')}</span></TableHead>
+              <TableHead data-col='action'><span className='block truncate' title={t('操作')}>{t('操作')}</span></TableHead>
             </TableRow></TableHeader>
             <TableBody>{shown.map(item => {
               const changeText = itemChange(item, detail.taskId)
               return <TableRow key={item.id}>
-                <TableCell className='whitespace-normal break-words leading-[1.5]'>{item.providerLabel || item.provider || '—'}</TableCell>
-                <TableCell className='whitespace-normal [overflow-wrap:anywhere] leading-[1.5]'><span title={item.accountId ?? undefined}>{item.accountName || item.accountId || emptyScope}</span></TableCell>
-                <TableCell className='overflow-hidden whitespace-nowrap'><ItemStatus status={item.status} /></TableCell>
-                <TableCell className='overflow-hidden text-ellipsis whitespace-nowrap' title={changeText}>{changeText}</TableCell>
+                <TableCell className='whitespace-normal break-words text-center leading-[1.5]'>{item.providerLabel || item.provider || '—'}</TableCell>
+                <TableCell className='whitespace-normal [overflow-wrap:anywhere] leading-[1.5]'>
+                  <div className='flex flex-col gap-0.5'>
+                    <span title={item.accountId ?? undefined}>{item.accountName || item.accountId || emptyScope}</span>
+                    {item.warmupGroup || item.warmupModel ? (
+                      <span className='font-mono text-[10.5px] text-muted-foreground'>
+                        {[item.warmupGroup === 'default' ? t('默认配额') : item.warmupGroup, item.warmupModel].filter(Boolean).join(' · ')}
+                      </span>
+                    ) : null}
+                  </div>
+                </TableCell>
+                <TableCell className='overflow-hidden whitespace-nowrap text-center'><ItemStatus status={item.status} /></TableCell>
+                <TableCell className='overflow-hidden text-ellipsis whitespace-nowrap text-center' title={changeText}>{changeText}</TableCell>
                 <TableCell className='maintenance-reason'>{itemMessage(item, detail.taskId)}</TableCell>
-                <TableCell className='overflow-hidden whitespace-nowrap text-right'>
+                <TableCell className='overflow-hidden whitespace-nowrap text-center'>
                   <Button size='sm' variant='link' className='hover:no-underline' onClick={() => setSelected(item)}>
                     {item.status === 'failed' ? t('查看原因') : t('查看详情')}
                   </Button>

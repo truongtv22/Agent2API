@@ -38,8 +38,14 @@ fn response(result: Result<Value, String>) -> Response {
     }
 }
 
-async fn run_json(action: impl FnOnce() -> Result<Value, String> + Send + 'static) -> Response {
-    match crate::server::core::blocking::run(action).await {
+async fn run_json(
+    state: ServerState,
+    action: impl FnOnce(&ServerState) -> Result<Value, String> + Send + 'static,
+) -> Response {
+    let result = crate::server::core::blocking::run(move || {
+        agents::with_local_gateway(&state, || action(&state))
+    }).await;
+    match result {
         Ok(result) => response(result),
         Err(error) => management_error(500, error.to_string()),
     }
@@ -59,14 +65,7 @@ pub async fn list_agents(
         query.refresh.as_deref().map(str::trim),
         Some("1" | "true" | "TRUE")
     );
-    match crate::server::core::blocking::run(move || {
-        agents::snapshot_with_options(state.port, force_refresh)
-    })
-    .await
-    {
-        Ok(value) => ok_json(value),
-        Err(error) => management_error(500, error.to_string()),
-    }
+    run_json(state, move |state| Ok(agents::snapshot_with_options(state.port, force_refresh))).await
 }
 
 #[derive(serde::Deserialize)]
@@ -76,15 +75,46 @@ pub struct ModelQuery {
 }
 
 pub async fn list_models(State(state): State<ServerState>, Query(query): Query<ModelQuery>) -> Response {
-    run_json(move || {
+    run_json(state, move |state| {
         agents::catalog::models(state.store(), query.gateway_key_id.as_deref())
             .map(|models| json!({ "models": models }))
     })
     .await
 }
 
+/// GET /api/agents/gateway-context —— 供桌面远端模式读取默认模型与可用网关 Key（不触发服务端本机客户端扫描）。
+pub async fn gateway_context(State(state): State<ServerState>) -> Response {
+    run_json(state, move |state| {
+        let ctx = agents::local_gateway_context(state.port);
+        let keys: Vec<Value> = ctx
+            .keys
+            .into_iter()
+            .map(|key| {
+                json!({
+                    "id": key.id,
+                    "name": key.name,
+                    "key": key.key,
+                    "allowedModels": key.allowed_models,
+                    "allowedProviders": key.allowed_providers,
+                    "allowedAccounts": key.allowed_accounts,
+                    "allowedRoutingGroups": key.allowed_routing_groups,
+                    "providerListMode": key.list_modes.providers.as_str(),
+                    "accountListMode": key.list_modes.accounts.as_str(),
+                    "routingGroupListMode": key.list_modes.routing_groups.as_str(),
+                    "modelListMode": key.list_modes.models.as_str(),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "defaultModel": ctx.default_model,
+            "keys": keys,
+        }))
+    })
+    .await
+}
+
 pub async fn save_profiles(State(state): State<ServerState>, body: Bytes) -> Response {
-    run_json(move || {
+    run_json(state, move |state| {
         let payload = payload(&body)?;
         let def = definition(&payload)?;
         // 路径偏好不改变客户端自身的配置加载位置。
@@ -101,6 +131,7 @@ pub async fn save_profiles(State(state): State<ServerState>, body: Bytes) -> Res
             return Ok(agents::snapshot(state.port));
         }
         let current = agents::store::load_client(def.id)?;
+        let config_path = agents::paths::detect(def).path;
         let items = payload
             .get("profiles")
             .and_then(Value::as_array)
@@ -115,13 +146,13 @@ pub async fn save_profiles(State(state): State<ServerState>, body: Bytes) -> Res
                 .iter()
                 .find(|profile| profile.id == text(item, "id"));
             let mut profile = agents::store::from_request(item, old)?;
-            agents::model_config::normalize(def, &mut profile);
+            agents::model_config::normalize_at(def, Some(&config_path), &mut profile);
             if !ids.insert(profile.id.clone()) || profile.id.is_empty() {
                 return Err("方案 ID 不能为空或重复".into());
             }
             let unchanged = old.is_some_and(|old| same_profile(old, &profile));
             if !unchanged {
-                agents::validate::profile(def, &profile)?;
+                agents::validate::profile_at(def, Some(&config_path), &profile)?;
                 agents::validate::require_gateway_url(&profile, state.port)?;
                 profile.updated_at = crate::server::logging::now_ms();
             } else if let Some(old) = old {
@@ -197,7 +228,7 @@ fn selected_profile(
 }
 
 pub async fn preview_profile(State(state): State<ServerState>, body: Bytes) -> Response {
-    run_json(move || {
+    run_json(state, move |state| {
         let payload = payload(&body)?;
         let def = definition(&payload)?;
         let path = agents::paths::detect(def).path;
@@ -205,40 +236,40 @@ pub async fn preview_profile(State(state): State<ServerState>, body: Bytes) -> R
         if action.starts_with("config-") {
             return agents::configuration_actions::create_preview(def, &payload, state.store(), state.port);
         }
+        if action == "codex-context" {
+            return agents::codex_context::create_preview(def, &path, &payload);
+        }
         if action == "native-edit" || action == "native-delete" {
             return agents::native::create_preview(def, &path, &payload, state.port);
         }
         if action == "restore" || action == "disconnect" {
             return agents::apply::restore_preview(def, &path, action == "disconnect");
         }
-        let profile = selected_profile(def, &payload, true)?;
+        let mut profile = selected_profile(def, &payload, true)?;
+        agents::catalog::sync_profile(state.store(), def, Some(&path), &mut profile, None, true)?;
         agents::catalog::validate_profile(state.store(), &profile)?;
-        if action == "quick-connect" {
-            return agents::quick_connect::create_preview(def, &path, &profile, state.port);
-        }
         agents::preview::create(def, &path, &profile, &operation(def, &payload)?, state.port)
     })
     .await
 }
 
 pub async fn apply_profile(State(state): State<ServerState>, body: Bytes) -> Response {
-    run_json(move || {
+    run_json(state, move |state| {
         let payload = payload(&body)?;
         let def = definition(&payload)?;
         let path = agents::paths::detect(def).path;
         let action = text(&payload, "operation");
         let applied = if action.starts_with("config-") {
             agents::configuration_actions::apply(def, &payload, state.store(), state.db(), state.port)?
+        } else if action == "codex-context" {
+            agents::codex_context::apply(def, &path, &payload)?
         } else if action == "native-edit" || action == "native-delete" {
             agents::native::apply(def, &path, &payload, state.port)?
         } else {
-            let profile = selected_profile(def, &payload, action == "quick-connect")?;
+            let mut profile = selected_profile(def, &payload, false)?;
+            agents::catalog::sync_profile(state.store(), def, Some(&path), &mut profile, None, true)?;
             agents::catalog::validate_profile(state.store(), &profile)?;
-            if action == "quick-connect" {
-                agents::quick_connect::apply(def, &path, &profile, text(&payload, "token"), state.port)?
-            } else {
-                agents::apply::apply(def, &path, &profile, &operation(def, &payload)?, text(&payload, "token"), state.port)?
-            }
+            agents::apply::apply(def, &path, &profile, &operation(def, &payload)?, text(&payload, "token"), state.port)?
         };
         let mut snapshot = agents::snapshot(state.port);
         if let Some(object) = snapshot.as_object_mut() {
@@ -250,7 +281,7 @@ pub async fn apply_profile(State(state): State<ServerState>, body: Bytes) -> Res
 }
 
 pub async fn restore_client(State(state): State<ServerState>, body: Bytes) -> Response {
-    run_json(move || {
+    run_json(state, move |state| {
         let payload = payload(&body)?;
         let def = definition(&payload)?;
         let path = agents::paths::detect(def).path;
@@ -270,12 +301,12 @@ pub async fn restore_client(State(state): State<ServerState>, body: Bytes) -> Re
 }
 
 pub async fn import_client(State(state): State<ServerState>, body: Bytes) -> Response {
-    run_json(move || {
+    run_json(state, move |state| {
         let payload = payload(&body)?;
         let def = definition(&payload)?;
         let path = agents::paths::detect(def).path;
         let mut live = agents::discover::read(def, &path)?;
-        let gateway = format!("http://127.0.0.1:{}", state.port);
+        let gateway = agents::validate::gateway_base_or(state.port);
         for profile in &mut live {
             profile.kind = agents::kind_of(&profile.base_url, &gateway).into();
         }
@@ -407,5 +438,196 @@ pub async fn sync_local_direct(
     {
         Ok(value) => ok_json(value),
         Err(error) => management_error(500, error),
+    }
+}
+
+fn valid_device_id(raw: &str) -> bool {
+    let len = raw.len();
+    (1..=64).contains(&len)
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientStatsQuery {
+    device_id: Option<String>,
+}
+
+/// GET /api/agents/local-direct/client-stats?deviceId=... —— 查询指定远程客户端电脑已上报到本服务器的采集统计。
+pub async fn client_local_direct_stats(
+    State(state): State<ServerState>,
+    Query(query): Query<ClientStatsQuery>,
+) -> Response {
+    let device_id = query
+        .device_id
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    if !valid_device_id(&device_id) {
+        return management_error(400, "缺少有效的 deviceId");
+    }
+    let stats = state.request_stats();
+    match crate::server::core::blocking::run(move || {
+        let map = stats.local_direct_agent_stats_for_device(&device_id);
+        Ok::<Value, String>(json!({
+            "deviceId": device_id,
+            "stats": map,
+        }))
+    })
+    .await
+    {
+        Ok(Ok(value)) => ok_json(value),
+        Ok(Err(error)) => management_error(400, error),
+        Err(error) => management_error(500, error.to_string()),
+    }
+}
+
+/// POST /api/agents/local-direct/ingest —— 接收远程桌面客户端在本机扫描到的直连用量统计并汇总入库（不含对话原文）。
+pub async fn ingest_client_local_direct(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Response {
+    const MAX_RECORDS_PER_BATCH: usize = 500;
+    let parsed = match payload(&body) {
+        Ok(value) => value,
+        Err(error) => return management_error(400, error),
+    };
+    let device_id = text(&parsed, "deviceId").to_string();
+    if !valid_device_id(&device_id) {
+        return management_error(400, "缺少有效的 deviceId");
+    }
+    let device_name: String = text(&parsed, "deviceName").chars().take(64).collect();
+    let collector_id = text(&parsed, "collectorId").to_ascii_lowercase();
+    if !crate::server::core::local_direct::manifest::is_valid_slug(&collector_id) {
+        return management_error(400, "缺少有效的 collectorId");
+    }
+    let collector_name = {
+        let raw = text(&parsed, "collectorName");
+        if raw.is_empty() {
+            collector_id.clone()
+        } else {
+            raw.chars().take(64).collect()
+        }
+    };
+    let Some(raw_records) = parsed.get("records").and_then(Value::as_array) else {
+        return management_error(400, "records 必须是数组");
+    };
+    if raw_records.len() > MAX_RECORDS_PER_BATCH {
+        return management_error(
+            400,
+            format!("单批最多上报 {MAX_RECORDS_PER_BATCH} 条采集记录"),
+        );
+    }
+    let mut records = Vec::with_capacity(raw_records.len());
+    for item in raw_records {
+        match serde_json::from_value::<crate::server::core::local_direct::protocol::CollectorScanRecord>(
+            item.clone(),
+        ) {
+            Ok(rec) => records.push(rec),
+            Err(err) => return management_error(400, format!("采集记录格式无效：{err}")),
+        }
+    }
+
+    let stats = state.request_stats();
+    let store = state.store().clone();
+    match crate::server::core::blocking::run(move || {
+        let now_ms = crate::server::logging::now_ms();
+        let account_names = store.antigravity_email_names();
+        let items: Vec<_> = records
+            .into_iter()
+            .filter_map(|rec| {
+                crate::server::core::local_direct::protocol::record_to_ingest_item_for_device(
+                    &collector_id,
+                    &collector_name,
+                    &account_names,
+                    rec,
+                    now_ms,
+                    &device_id,
+                    &device_name,
+                )
+            })
+            .collect();
+        let report = stats
+            .ingest_local_direct(items, &[])
+            .ok_or_else(|| "数据库不可用，无法写入本机直连采集记录".to_string())?;
+        if report.inserted > 0 {
+            let host_label = if device_name.is_empty() {
+                device_id.as_str()
+            } else {
+                device_name.as_str()
+            };
+            let msg = format!(
+                "已接收客户端「{host_label}」上报的 {} 条本机直连请求（去重网关同源 {} 条）",
+                report.inserted, report.deduped_gateway
+            );
+            crate::server::logging::log_event(
+                "info",
+                "server",
+                &format!("[LocalDirect] {msg}"),
+                Some(json!({
+                    "routine": true,
+                    "component": "LocalDirect",
+                    "deviceId": device_id,
+                    "deviceName": device_name,
+                    "collector": collector_id,
+                    "inserted": report.inserted,
+                    "dedupedGateway": report.deduped_gateway,
+                })),
+            );
+        }
+        let device_stats = stats.local_direct_agent_stats_for_device(&device_id);
+        Ok::<Value, String>(json!({
+            "success": true,
+            "report": report,
+            "stats": device_stats,
+        }))
+    })
+    .await
+    {
+        Ok(Ok(value)) => ok_json(value),
+        Ok(Err(error)) => management_error(400, error),
+        Err(error) => management_error(500, error.to_string()),
+    }
+}
+
+/// PUT /api/agents/local-direct/device-name —— 更新指定远端客户端设备在历史本机直连记录中的别名。
+pub async fn rename_client_local_direct_device(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Response {
+    let parsed = match payload(&body) {
+        Ok(value) => value,
+        Err(error) => return management_error(400, error),
+    };
+    let device_id = text(&parsed, "deviceId").to_string();
+    if !valid_device_id(&device_id) {
+        return management_error(400, "缺少有效的 deviceId");
+    }
+    let raw_name = text(&parsed, "deviceName");
+    if raw_name.is_empty() {
+        return management_error(400, "设备名称不能为空");
+    }
+    if raw_name.chars().any(char::is_control) {
+        return management_error(400, "设备名称不能包含控制字符");
+    }
+    let device_name: String = raw_name.chars().take(48).collect();
+    let stats = state.request_stats();
+    match crate::server::core::blocking::run(move || {
+        let updated = stats.rename_local_direct_device(&device_id, &device_name)?;
+        Ok::<Value, String>(json!({
+            "success": true,
+            "deviceId": device_id,
+            "deviceName": device_name,
+            "updated": updated,
+        }))
+    })
+    .await
+    {
+        Ok(Ok(value)) => ok_json(value),
+        Ok(Err(error)) => management_error(400, error),
+        Err(error) => management_error(500, error.to_string()),
     }
 }

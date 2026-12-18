@@ -34,7 +34,7 @@ use crate::server::core::providers::catalog::{
 use crate::server::core::upstream::usage::{RequestTelemetry, TelemetrySnapshot};
 use crate::server::errors::GatewayError;
 use crate::server::logging;
-use crate::server::request_stats::{RequestStats, RunningProgress};
+use crate::server::request_stats::{RequestStats, RunningProgress, MAX_MODEL_CHARS};
 use crate::server::ServerState;
 
 mod raw;
@@ -114,6 +114,8 @@ pub mod terminal {
         b"event:message_stop\n", b"event:message_stop\r\n",
         b"event: error\n", b"event: error\r\n", b"event:error\n", b"event:error\r\n",
     ];
+    /// Gemini SSE 没有独立哨兵行，且尾随 usageMetadata 可能在 finishReason 之后到达，按 EOF 正常收尾。
+    pub const GEMINI: super::TerminalFrames = &[];
 }
 
 // ─── 模型解析 ───────────────────────────────────────────────
@@ -124,6 +126,10 @@ pub mod terminal {
 ///   ① 未指定 → 默认模型回落链（config 的 defaultModel → 目录 isDefault → 目录首项）
 ///   ② 路由全链（原生 + 映射）全关闭 → 404（`model_not_found`）
 ///   ③ **广告视图里没有** → 404（带相近模型提示，`model_not_found`）
+///
+/// 点名的名字超过 `MAX_MODEL_CHARS` 个字符时在 ① 之前直接 400：后面的每一步都要拿
+/// 这个名字去查表，相近模型提示还是 O(n·m) 的编辑距离，而名字可以任意长（网关面
+/// 关了 `DefaultBodyLimit`）。真实模型 id 一般几十个字符，碰不到这条。
 ///
 /// ── ② 与 ③ 的状态码为什么是 404（本轮修正）────────────────────
 /// 这两个判定的语义都是「这个模型对你（下游）不存在」：② 是网关主动关闭、
@@ -168,12 +174,42 @@ pub mod terminal {
 /// 连「存在性」都不该向下游暴露：能列出却打不通，是比 404 更难解释的一种。
 ///
 /// 默认模型回落也必须收窄到 Key 的模型白名单；权限检查不因缺少账号而跳过。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResolveKind {
+    Chat,
+    Image,
+    Embedding,
+    Rerank,
+    Decision,
+}
+
+impl ResolveKind {
+    fn routing_group<'a>(
+        self,
+        profiles: &'a config::RoutingProfiles,
+        model: &str,
+    ) -> Option<&'a config::RoutingGroup> {
+        match self {
+            Self::Chat => {
+                // 开启供应商前缀路由且请求命中已知供应商前缀时，仅允许精确匹配路由组入口，
+                // 避免被其他路由组宽泛的前缀/后缀/包含规则劫持。
+                if crate::server::core::providers::catalog::split_provider_prefixed_model(model).is_some() {
+                    profiles.group_for_exact_model(model)
+                } else {
+                    profiles.group_for_model(model)
+                }
+            }
+            Self::Image | Self::Embedding | Self::Rerank | Self::Decision => profiles.group_for_exact_model(model),
+        }
+    }
+}
+
 pub fn resolve_model(
     state: &ServerState,
     payload: &mut Value,
     scope: Option<&KeyScope>,
 ) -> Result<String, GatewayError> {
-    resolve_model_for(state, payload, scope, false)
+    resolve_model_for(state, payload, scope, ResolveKind::Chat)
 }
 
 pub fn resolve_image_model(
@@ -181,14 +217,38 @@ pub fn resolve_image_model(
     payload: &mut Value,
     scope: Option<&KeyScope>,
 ) -> Result<String, GatewayError> {
-    resolve_model_for(state, payload, scope, true)
+    resolve_model_for(state, payload, scope, ResolveKind::Image)
+}
+
+pub fn resolve_embedding_model(
+    state: &ServerState,
+    payload: &mut Value,
+    scope: Option<&KeyScope>,
+) -> Result<String, GatewayError> {
+    resolve_model_for(state, payload, scope, ResolveKind::Embedding)
+}
+
+pub fn resolve_rerank_model(
+    state: &ServerState,
+    payload: &mut Value,
+    scope: Option<&KeyScope>,
+) -> Result<String, GatewayError> {
+    resolve_model_for(state, payload, scope, ResolveKind::Rerank)
+}
+
+pub fn resolve_decision_model(
+    state: &ServerState,
+    payload: &mut Value,
+    scope: Option<&KeyScope>,
+) -> Result<String, GatewayError> {
+    resolve_model_for(state, payload, scope, ResolveKind::Decision)
 }
 
 fn resolve_model_for(
     state: &ServerState,
     payload: &mut Value,
     scope: Option<&KeyScope>,
-    image_generation: bool,
+    kind: ResolveKind,
 ) -> Result<String, GatewayError> {
     if let Some(object) = payload.as_object_mut() {
         object.remove(crate::server::core::compact_routing::ROUTE_FIELD);
@@ -196,18 +256,33 @@ fn resolve_model_for(
         object.remove("_wb_route_continue");
     }
     let requested = model_field_text(payload);
+    if requested.chars().nth(MAX_MODEL_CHARS).is_some() {
+        // 文案不回显名字：这条摘要会原样进请求日志的 error 列，也会回给客户端
+        return Err(GatewayError::bad_request(format!(
+            "模型名过长：最多 {MAX_MODEL_CHARS} 个字符"
+        )));
+    }
     // 客户端是否**点名**了模型：默认值注入后这个事实就丢了，先记下来
     let client_named = !requested.is_empty();
     if !client_named {
+        if kind == ResolveKind::Embedding {
+            return Err(GatewayError::bad_request("嵌入请求必须指定 model"));
+        }
+        if kind == ResolveKind::Rerank {
+            return Err(GatewayError::bad_request("重排请求必须指定 model"));
+        }
+        if kind == ResolveKind::Decision {
+            return Err(GatewayError::bad_request("决策请求必须指定 model"));
+        }
         // 客户端没点名 → 网关默认。三级回落链的候选集合走
         // `default_model_catalog()`（按「认不认默认模型概念」收窄后的聚合清单）：
         // 一家都不认时不注入 model，按「未指定」处理（让上游用它自己的默认）
         let snapshot = config::current();
         let default_model = snapshot.default_model();
         // 白名单收窄：不限制时 `allowed` 恒真，等价于原逻辑（零行为差异）
-        let allowed = |name: &str| key_scope::allows_model(scope, name);
+        let allowed = |name: &str| key_scope::allows_model_or_group(scope, name);
         let models = default_model_catalog();
-        let fallback = if (config::routing_profiles().group_for_model(default_model).is_some() || default_model_usable(default_model)) && allowed(default_model) {
+        let fallback = if (kind.routing_group(&config::routing_profiles(), default_model).is_some() || default_model_usable(default_model)) && allowed(default_model) {
             Some(default_model.to_string())
         } else {
             models
@@ -235,28 +310,38 @@ fn resolve_model_for(
                     Value::String(text) => text.clone(),
                     other => other.to_string(),
                 })
+                .or_else(|| {
+                    config::routing_profiles()
+                        .groups
+                        .values()
+                        .find(|group| key_scope::allows_routing_group(scope, &group.id, &group.model))
+                        .map(|group| group.model.clone())
+                })
         };
         if let Some(fallback) = fallback {
             if let Some(object) = payload.as_object_mut() {
                 object.insert("model".to_string(), Value::String(fallback));
             }
-        } else if scope.is_some_and(KeyScope::restricts_models) {
-            // 这条 Key 限制了模型、而目录里**没有一个是它被授权的**：
+        } else if scope.is_some_and(KeyScope::restricts_model_entries) {
+            // 这条 Key 限制了模型或绑定了路由组、而目录里**没有一个是它被授权的**：
             // 继续往下走只会让上游拿它自己的默认模型去回答（白名单形同虚设），
             // 所以在这里就明确拒绝。文案指向该去改什么（管理页那两处）。
             return Err(GatewayError::bad_request(
-                "这把网关 Key 的可用模型列表里没有任何当前可用的模型：请到「网关 Key」页为它勾选可用模型",
+                "这把网关 Key 的绑定路由组或可用模型列表里没有任何当前可用的模型：请到「网关 Key」页检查它的访问范围",
             )
             .with_code("model_not_found"));
         }
     }
     let mut requested_model = model_field_text(payload);
     // 空路由也是已登记入口；权限照常检查，具体不可用原因交给组内选路报告。
-    if let Some(group) = config::routing_profiles().group_for_model(&requested_model) {
-        if !key_scope::allows_model(scope, &requested_model) {
-            return Err(GatewayError::with_status(404, "此路由组不在网关 Key 的可用模型列表里").with_code("model_not_found"));
+    if let Some(group) = kind.routing_group(&config::routing_profiles(), &requested_model) {
+        if !key_scope::allows_routing_group(scope, &group.id, &requested_model) {
+            return Err(GatewayError::with_status(404, "此路由组不在网关 Key 的允许访问范围内").with_code("model_not_found"));
         }
-        if image_generation { return Err(GatewayError::bad_request("对话路由组不能用于图片生成")); }
+        if kind == ResolveKind::Image { return Err(GatewayError::bad_request("对话路由组不能用于图片生成")); }
+        if kind == ResolveKind::Embedding { return Err(GatewayError::bad_request("对话路由组不能用于嵌入向量请求")); }
+        if kind == ResolveKind::Rerank { return Err(GatewayError::bad_request("对话路由组不能用于重排请求")); }
+        if kind == ResolveKind::Decision { return Err(GatewayError::bad_request("对话路由组不能用于决策评估请求")); }
         if let Some(object) = payload.as_object_mut() {
             object.insert("model".into(), group.model.clone().into());
             object.insert("_wb_route_group_id".into(), group.id.clone().into());
@@ -264,7 +349,7 @@ fn resolve_model_for(
         config::remember_request_model(&group.model);
         return Ok(group.model.clone());
     }
-    if !image_generation {
+    if kind == ResolveKind::Chat {
         if let Some(alias) = crate::server::core::trae_model_ids::legacy_model_alias(&requested_model) {
             if let Some(object) = payload.as_object_mut() {
                 object.insert("model".into(), Value::String(alias.clone()));
@@ -309,22 +394,103 @@ fn resolve_model_for(
         }
     }
     if !requested_model.is_empty() && !key_scope::allows_model(scope, &requested_model) {
-        return Err(GatewayError::with_status(404, format!(
-            "模型 '{requested_model}' 不可用：不在这把网关 Key 的可用模型列表里"
-        )).with_code("model_not_found"));
+        let message = if scope.is_some_and(KeyScope::restricts_routing_groups) {
+            format!("模型 '{requested_model}' 不可用：不在这把网关 Key 的允许访问范围内")
+        } else {
+            format!("模型 '{requested_model}' 不可用：已被这把网关 Key 的模型名单限制")
+        };
+        return Err(GatewayError::with_status(404, message).with_code("model_not_found"));
     }
-    if !image_generation && !requested_model.is_empty() {
+    if !requested_model.is_empty() {
         let providers = crate::server::core::providers::catalog::forwarding_providers(&requested_model);
-        if !providers.is_empty() && providers.iter().all(|provider| {
-            crate::server::core::providers::images::provider_model_is_image(provider, &requested_model)
-        }) {
+        if kind == ResolveKind::Chat
+            && !providers.is_empty()
+            && providers.iter().all(|provider| {
+                crate::server::core::providers::images::provider_model_is_image(provider, &requested_model)
+            })
+        {
             return Err(GatewayError::bad_request(format!(
                 "模型 '{requested_model}' 是图片生成模型，请使用 POST /v1/images/generations"
-            )).with_code("image_generation_required"));
+            ))
+            .with_code("image_generation_required"));
+        }
+        if kind == ResolveKind::Chat
+            && !providers.is_empty()
+            && providers.iter().all(|provider| {
+                crate::server::core::providers::embeddings::provider_model_is_embedding(provider, &requested_model)
+            })
+        {
+            return Err(GatewayError::bad_request(format!(
+                "模型 '{requested_model}' 是嵌入模型，请使用 POST /v1/embeddings"
+            ))
+            .with_code("embedding_endpoint_required"));
+        }
+        if kind == ResolveKind::Chat
+            && !providers.is_empty()
+            && providers.iter().all(|provider| {
+                crate::server::core::providers::rerank::provider_model_is_rerank(provider, &requested_model)
+            })
+        {
+            return Err(GatewayError::bad_request(format!(
+                "模型 '{requested_model}' 是重排模型，请使用 POST /v1/rerank"
+            ))
+            .with_code("rerank_endpoint_required"));
+        }
+        if kind == ResolveKind::Chat
+            && !providers.is_empty()
+            && providers.iter().all(|provider| {
+                crate::server::core::providers::decisions::provider_model_is_decision(provider, &requested_model)
+            })
+        {
+            return Err(GatewayError::bad_request(format!(
+                "模型 '{requested_model}' 是决策模型，请使用 POST /v1/decisions 或 POST /v1/systemone"
+            ))
+            .with_code("decision_endpoint_required"));
+        }
+        if kind == ResolveKind::Embedding
+            && !providers.is_empty()
+            && !providers.iter().any(|provider| {
+                crate::server::core::providers::embeddings::provider_model_is_embedding(provider, &requested_model)
+            })
+        {
+            let message = if providers.iter().all(|provider| {
+                crate::server::core::providers::rerank::provider_model_is_rerank(provider, &requested_model)
+            }) {
+                format!("模型 '{requested_model}' 是重排模型，请使用 POST /v1/rerank")
+            } else if providers.iter().all(|provider| {
+                crate::server::core::providers::decisions::provider_model_is_decision(provider, &requested_model)
+            }) {
+                format!("模型 '{requested_model}' 是决策模型，请使用 POST /v1/decisions 或 POST /v1/systemone")
+            } else {
+                format!("模型 '{requested_model}' 不是嵌入模型，请使用对话接口或选择嵌入模型")
+            };
+            return Err(GatewayError::bad_request(message).with_code("embedding_not_supported"));
+        }
+        if kind == ResolveKind::Rerank
+            && !providers.is_empty()
+            && !providers.iter().any(|provider| {
+                crate::server::core::providers::rerank::provider_model_is_rerank(provider, &requested_model)
+            })
+        {
+            return Err(GatewayError::bad_request(format!(
+                "模型 '{requested_model}' 不是重排模型，请使用对应协议接口或在模型管理中调整请求协议"
+            ))
+            .with_code("rerank_not_supported"));
+        }
+        if kind == ResolveKind::Decision
+            && !providers.is_empty()
+            && !providers.iter().any(|provider| {
+                crate::server::core::providers::decisions::provider_model_is_decision(provider, &requested_model)
+            })
+        {
+            return Err(GatewayError::bad_request(format!(
+                "模型 '{requested_model}' 不是决策模型，请使用对应协议接口或在模型管理中将其协议调整为 Decisions 或 System One"
+            ))
+            .with_code("decision_not_supported"));
         }
     }
     // 记录本次实际用的模型（默认值已填充完毕），供账号页筛选默认选中
-    if !requested_model.is_empty() && !image_generation {
+    if !requested_model.is_empty() && kind == ResolveKind::Chat {
         config::remember_request_model(&requested_model);
     }
     Ok(requested_model)
@@ -385,6 +551,16 @@ pub fn user_agent_of(headers: &axum::http::HeaderMap) -> String {
 pub fn request_source(
     headers: &axum::http::HeaderMap,
     identity: Option<axum::extract::Extension<crate::server::request_stats::ApiKeyIdentity>>,
+    client_ip: Option<axum::extract::Extension<crate::server::request_stats::RequestClientIp>>,
+) -> crate::server::request_stats::RequestSource {
+    request_source_at(headers, "", identity, client_ip)
+}
+
+pub fn request_source_at(
+    headers: &axum::http::HeaderMap,
+    endpoint: &str,
+    identity: Option<axum::extract::Extension<crate::server::request_stats::ApiKeyIdentity>>,
+    client_ip: Option<axum::extract::Extension<crate::server::request_stats::RequestClientIp>>,
 ) -> crate::server::request_stats::RequestSource {
     let behavior_client = crate::server::core::client::classify(
         headers.get(header::USER_AGENT).and_then(|value| value.to_str().ok()).unwrap_or(""),
@@ -392,11 +568,12 @@ pub fn request_source(
     let snapshot = crate::server::config::client_identification::current();
     let defaults = crate::server::core::client::ClientSettings::default();
     let (client, evidence) = crate::server::core::client::identify(
-        crate::server::core::client::ClientEvidence::capture(headers),
+        crate::server::core::client::ClientEvidence::capture(headers).with_endpoint(endpoint),
         snapshot.settings.as_ref().unwrap_or(&defaults),
     );
     crate::server::request_stats::RequestSource {
         client,
+        client_ip: client_ip.map(|axum::extract::Extension(ip)| ip.0).unwrap_or_default(),
         api_key: identity.map(|axum::extract::Extension(identity)| identity).unwrap_or_default(),
         evidence: Some(evidence),
         behavior_client,
@@ -448,6 +625,8 @@ pub struct RecordContext {
     /// 同形，唯一的分野就是「谁发起的」—— 存档时要能把它标出来（报表排除、
     /// 请求日志标记）。
     pub is_test: bool,
+    /// 客户端请求是否为流式响应（非流式不计算生成速度；`RecordingStream` 构造时强制置为 true）。
+    pub is_stream: bool,
     /// 入口采集的统计分类、识别依据与已鉴权的 Key 身份。
     pub source: crate::server::request_stats::RequestSource,
 }
@@ -488,6 +667,7 @@ pub fn record_early_failure(
         raw_request: None,
         raw_response: None,
         is_test: source.is_internal(),
+        is_stream: false,
         source: source.clone(),
     };
     record_entry(&context, Some(error.message.clone()));
@@ -500,10 +680,22 @@ pub fn live_row_sink(
     started_at: i64,
 ) -> impl Fn(&TelemetrySnapshot) + Send + Sync {
     let live = super::live_progress::sink(stats, id);
-    move |snapshot| live(running_progress(snapshot, started_at))
+    // 只有路由快照版本实际递增（首次选路、真实选路替换占位、换号重选或改写挂载）时才随进度携带完整 route，
+    // 其余在途回写只更新轻量字段，避免每秒反复序列化写入大块 route JSON。
+    let last_route_revision = std::sync::atomic::AtomicU64::new(0);
+    move |snapshot| {
+        let include_route = snapshot.route.is_some()
+            && last_route_revision.swap(snapshot.route_revision, std::sync::atomic::Ordering::Relaxed)
+                != snapshot.route_revision;
+        live(running_progress(snapshot, started_at, include_route), snapshot.route_revision)
+    }
 }
 
-pub(super) fn running_progress(snapshot: &TelemetrySnapshot, started_at: i64) -> RunningProgress {
+pub(super) fn running_progress(
+    snapshot: &TelemetrySnapshot,
+    started_at: i64,
+    include_route: bool,
+) -> RunningProgress {
     RunningProgress {
         provider: snapshot.provider.clone().unwrap_or_default(),
         account_id: snapshot.account_id.clone(),
@@ -511,13 +703,19 @@ pub(super) fn running_progress(snapshot: &TelemetrySnapshot, started_at: i64) ->
         upstream_model: snapshot.upstream_model.clone(),
         upstream_reasoning: snapshot.upstream_reasoning.clone(),
         upstream_protocol: snapshot.upstream_protocol.clone(),
+        downstream_request_id: snapshot.downstream_request_id.clone(),
+        upstream_request_id: snapshot.upstream_request_id.clone(),
         attempts: snapshot.attempts.max(1),
-        first_response_ms: snapshot.first_response_at.map(|at| (at - started_at).max(0)),
+        first_response_ms: snapshot
+            .first_content_at
+            .or(snapshot.first_response_at)
+            .map(|at| (at - started_at).max(0)),
         phase: snapshot.phase.as_str().to_string(),
         // 初始连接阶段没有单独时间戳，沿用请求开始时刻。
         phase_started_at: snapshot.phase_started_at.or(Some(started_at)),
         attempt_details: stored_attempt_details(&snapshot.attempts_detail),
-        route: snapshot.route.clone(),
+        // `include_route=false` 时不重复写大字段，SQL 侧 `COALESCE(?13, route)` 保留已有快照。
+        route: if include_route { snapshot.route.clone() } else { None },
         sensitive_hits: stored_sensitive_hits(&snapshot.sensitive_hits),
         privacy_hits: stored_privacy_hits(&snapshot.privacy_hits),
     }
@@ -620,13 +818,15 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 pub struct RecordingStream {
-    inner: Box<dyn futures::Stream<Item = Result<Bytes, std::io::Error>> + Send + Unpin>,
+    inner: Option<Box<dyn futures::Stream<Item = Result<Bytes, std::io::Error>> + Send + Unpin>>,
     /// 收尾上下文；`take()` 走即表示「已记账」（保证恰好记一条）
     context: Option<RecordContext>,
     /// 收尾帧扫描器（`None` = 该入口没提供特征，等价于改前的行为）
     terminal: Option<TerminalScan>,
     /// 响应正文累积缓冲（`request_raw` 表的响应侧采集，见 [`RawCapture`]）
     raw: RawCapture,
+    /// 流式内容首字与流速采样器（旁路观察最终下发给客户端的 SSE 字节）
+    timing: Option<crate::server::core::upstream::stream_timing::StreamTimingTracker>,
 }
 
 impl RecordingStream {
@@ -637,14 +837,23 @@ impl RecordingStream {
     /// 成功请求被记成中断），所以这里不再提供「不带特征」的构造入口。
     pub fn with_terminals(
         inner: Box<dyn futures::Stream<Item = Result<Bytes, std::io::Error>> + Send + Unpin>,
-        context: RecordContext,
+        mut context: RecordContext,
         frames: TerminalFrames,
     ) -> Self {
+        context.is_stream = true;
         let terminal = if frames.is_empty() { None } else { Some(TerminalScan::new(frames)) };
-        // 响应侧采集与请求侧同一道闸：调试模式关着就不攒缓冲（零开销）——
+        // 响应侧采集与请求侧同一道闸：调试模式或请求明细记录关着就不攒缓冲（零开销）——
         // 这里定格一次，本请求的响应侧行为此后不再看开关（见 `RawCapture` 的说明）
-        let raw = RawCapture::new(crate::server::core::debug_traffic::enabled());
-        Self { inner, context: Some(context), terminal, raw }
+        let raw = RawCapture::new(
+            crate::server::core::debug_traffic::enabled() && context.stats.request_log_enabled(),
+        );
+        Self {
+            inner: Some(inner),
+            context: Some(context),
+            terminal,
+            raw,
+            timing: Some(crate::server::core::upstream::stream_timing::StreamTimingTracker::new()),
+        }
     }
 
     /// 记账并清空上下文（幂等：第二次调用什么都不做）。
@@ -653,6 +862,11 @@ impl RecordingStream {
     /// 或「正文就这么多」的时刻，此后不再有字节。
     fn settle(&mut self, fallback_error: Option<String>) {
         if let Some(mut context) = self.context.take() {
+            // 先释放内层流（触发 ForwardStream 等收口其上游采样摘要），再采集快照落账。
+            drop(self.inner.take());
+            if let Some(timing) = self.timing.take() {
+                context.telemetry.commit_stream_timing(timing.finish());
+            }
             // 流式路径构造时 raw_response 恒为 None，这里用缓冲定稿直接覆盖；
             // 若未来有入口想预填响应正文，那它不该再走流式包装（自相矛盾的约定）
             context.raw_response = self.raw.into_text();
@@ -684,13 +898,20 @@ impl futures::Stream for RecordingStream {
         if this.context.is_none() {
             return std::task::Poll::Ready(None);
         }
-        let polled = this.inner.poll_next_unpin(cx);
+        let polled = match this.inner.as_mut() {
+            Some(inner) => inner.poll_next_unpin(cx),
+            None => std::task::Poll::Ready(None),
+        };
         match &polled {
             std::task::Poll::Ready(Some(Ok(bytes))) => {
-                // 首响采集：**下发的第一个字节**到达时记一次（挂在透传流上而不是
-                // 上游字节流上，于是各条转发路径在此收敛为同一处）
+                // 传输首字节仅记兜底，真实语义首字与流速由 StreamTimingTracker 识别。
                 if let Some(context) = &this.context {
-                    context.telemetry.note_first_frame();
+                    if !bytes.is_empty() {
+                        context.telemetry.note_transport_frame();
+                    }
+                    if let Some(at) = this.timing.as_mut().and_then(|timing| timing.feed(bytes)) {
+                        context.telemetry.note_first_content(at);
+                    }
                 }
                 // 采集完整响应副本，透传字节原样不动。
                 this.raw.push(bytes);
@@ -729,6 +950,15 @@ impl Drop for RecordingStream {
     }
 }
 
+/// 传递给 [`transformed_stream`] 转换闭包的输入事件。
+///
+/// - [`Chunk`](Self::Chunk)：上游到达一段原始字节分片；
+/// - [`Eof`](Self::Eof)：上游流**正常结束**（未报错），通知转换状态机冲刷残留缓冲并补发终态帧。
+pub enum TransformInput<'a> {
+    Chunk(&'a [u8]),
+    Eof,
+}
+
 /// 把一条响应流包进「协议转换 + 记账」两层的通用装配。
 ///
 /// ── 为什么顺序是「先转换、后记账」────────────────────────────
@@ -749,20 +979,38 @@ impl Drop for RecordingStream {
 /// 而调用点手里本来就是 `ForwardOutcome::Stream` 给的装箱流 —— 直接收装箱
 /// 少一层泛型参数，也不必在调用点写 `Unpin` 约束。
 pub fn transformed_stream(
-    source: Box<dyn futures::Stream<Item = Result<Bytes, std::io::Error>> + Send + Unpin>,
+    mut source: Box<dyn futures::Stream<Item = Result<Bytes, std::io::Error>> + Send + Unpin>,
     context: RecordContext,
     terminals: TerminalFrames,
-    mut transform: impl FnMut(&[u8]) -> Vec<Bytes> + Send + 'static,
+    mut transform: impl FnMut(TransformInput<'_>) -> Vec<Bytes> + Send + 'static,
 ) -> Box<dyn futures::Stream<Item = Result<Bytes, std::io::Error>> + Send + Unpin> {
     use futures::StreamExt;
-    // 上游字节流 → 转换后的帧流
-    let converted = source.flat_map(move |item| {
-        let frames = match item {
-            Ok(chunk) => transform(&chunk),
+    use std::collections::VecDeque;
+    use std::task::Poll;
+
+    // 上游字节流 → 转换后的帧流；源流正常 EOF 时调用一次 Eof 兜底收尾，
+    // 避免上游漏发或粘连 [DONE] 导致下游收不到 response.completed / message_stop。
+    let mut pending: VecDeque<Result<Bytes, std::io::Error>> = VecDeque::new();
+    let mut eof_sent = false;
+    let converted = futures::stream::poll_fn(move |cx| loop {
+        if let Some(item) = pending.pop_front() {
+            return Poll::Ready(Some(item));
+        }
+        if eof_sent {
+            return Poll::Ready(None);
+        }
+        match source.poll_next_unpin(cx) {
+            Poll::Ready(Some(Ok(chunk))) => {
+                pending.extend(transform(TransformInput::Chunk(&chunk)).into_iter().map(Ok));
+            }
             // 上游断流：把错误原样透出（由 axum 结束连接）
-            Err(error) => return futures::stream::iter(vec![Err(error)]).boxed(),
-        };
-        futures::stream::iter(frames.into_iter().map(Ok)).boxed()
+            Poll::Ready(Some(Err(error))) => return Poll::Ready(Some(Err(error))),
+            Poll::Ready(None) => {
+                eof_sent = true;
+                pending.extend(transform(TransformInput::Eof).into_iter().map(Ok));
+            }
+            Poll::Pending => return Poll::Pending,
+        }
     });
     Box::new(RecordingStream::with_terminals(Box::new(converted), context, terminals))
 }
@@ -802,7 +1050,25 @@ pub fn sse_response(
     status: StatusCode,
     stream: Box<dyn futures::Stream<Item = Result<Bytes, std::io::Error>> + Send + Unpin>,
 ) -> Response {
-    let mut response = Response::new(Body::from_stream(stream));
+    sse_response_with_keepalive(status, stream, true)
+}
+
+/// 流式响应：`Content-Type: text/event-stream; charset=utf-8` +
+/// `Cache-Control: no-cache` + `Connection: keep-alive`，状态码透传。
+///
+/// 约束：`keepalive = true` 时，内层 `stream` 每次产出必须是完整 SSE 帧（行/事件边界对齐），
+/// 否则静默补发的 `: keepalive\n\n` 会插入半行中间破坏下游解析。
+pub fn sse_response_with_keepalive(
+    status: StatusCode,
+    stream: Box<dyn futures::Stream<Item = Result<Bytes, std::io::Error>> + Send + Unpin>,
+    keepalive: bool,
+) -> Response {
+    let body = if keepalive {
+        Body::from_stream(crate::server::core::stream_keepalive::KeepaliveStream::new(stream))
+    } else {
+        Body::from_stream(stream)
+    };
+    let mut response = Response::new(body);
     *response.status_mut() = status;
     let headers = response.headers_mut();
     headers.insert(
@@ -836,9 +1102,13 @@ pub fn error_response(
 
 /// 调试落盘：原始 body + 一行 meta（覆盖写；**失败不影响请求**）。
 ///
+/// 仅在开启调试模式（`debugMode`）时执行，关闭时不写任何调试文件，避免每个请求都覆写大请求体造成磁盘写放大。
 /// 与 Node 版一致：目录不存在时创建，任何 IO 失败都静默吞掉 ——
 /// 调试落盘是排障辅助，不能因为它失败就让用户的请求失败。
 pub fn write_debug_files(body: &[u8], method: &str, path: &str, user_agent: &str) {
+    if !config::debug_mode_enabled() {
+        return;
+    }
     let dir = config::config_dir().join(DEBUG_DIR);
     if std::fs::create_dir_all(&dir).is_err() {
         return;

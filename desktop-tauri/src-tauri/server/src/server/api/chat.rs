@@ -79,6 +79,7 @@ pub async fn chat_completions(
     key_scope: Option<Extension<crate::server::core::key_scope::KeyScope>>,
     key_identity: Option<Extension<crate::server::request_stats::ApiKeyIdentity>>,
     key_source: Option<Extension<Arc<crate::server::config::model_key_source::Source>>>,
+    client_ip: Option<Extension<crate::server::request_stats::RequestClientIp>>,
     body: Bytes,
 ) -> Response {
     let scope = key_scope.map(|Extension(scope)| scope);
@@ -86,7 +87,7 @@ pub async fn chat_completions(
     let started_at = logging::now_ms();
     // 请求来源客户端（UA 识别，见 `core::client`）：在 headers 被 move 进转发层
     // 之前先判好，早失败路径与收尾记账共用同一个值
-    let request_source = pipeline::request_source(&headers, key_identity);
+    let request_source = pipeline::request_source(&headers, key_identity, client_ip);
     // ① body 必须是 JSON 对象（数组/标量/null 都算非法）
     let parsed = serde_json::from_slice::<Value>(&body).ok();
     let Some(mut payload) = parsed.filter(Value::is_object) else {
@@ -166,6 +167,7 @@ pub async fn chat_completions(
 
     // 原始请求的去重键已在模型改写前计算。
     let telemetry = Arc::new(RequestTelemetry::with_model_key(key_source.map(|Extension(source)| source)));
+    telemetry.note_downstream_request_id(&headers);
     telemetry.capture_prompt_request(&request_source, &client_model);
     // 「进行中」行：模型解析已成功、转发即将开始 —— 先插一条 status=0 的明细，
     // 让请求日志在响应还没跑完时就能看到这条请求（收尾时由 `record` 的 UPDATE
@@ -243,7 +245,7 @@ pub async fn chat_completions(
             let context = RecordContext {
                 stats, telemetry, started_at, model: requested_model.clone(), client_model,
                 client_reasoning, client_protocol: "chat_completions".to_string(), status: i64::from(response.status), raw_request, raw_response: None,
-                is_test: false, source: request_source,
+                is_test: false, is_stream: false, source: request_source,
             };
             super::protocol::native_response::respond(response, context, &mut guard)
         }
@@ -274,6 +276,7 @@ pub async fn chat_completions(
                 raw_response: None,
                 // 转发主链路：不是模型测试（见 `RecordContext::is_test`）
                 is_test: false,
+                is_stream: true,
                 // 来源客户端：入口判好带进来（见 `RecordContext::client`）
                 source: request_source.clone(),
             };
@@ -317,6 +320,7 @@ pub async fn chat_completions(
                     raw_response,
                     // 转发主链路：不是模型测试
                     is_test: false,
+                    is_stream: false,
                     // 来源客户端：入口判好带进来
                     source: request_source.clone(),
                 },
@@ -352,6 +356,7 @@ pub async fn chat_completions(
                     raw_response: None,
                     // 转发主链路：不是模型测试
                     is_test: false,
+                    is_stream: false,
                     // 来源客户端：入口判好带进来
                     source: request_source.clone(),
                 },
@@ -401,6 +406,21 @@ pub async fn list_models(State(state): State<ServerState>, headers: HeaderMap) -
         return json_response(anthropic_models_view(&body));
     }
     raw_json(body)
+}
+
+/// GET /claude-desktop/v1/models —— Claude Desktop 3P 专用模型发现入口。
+/// 与 `/v1/models` 共用可选 Key 鉴权与 `KeyScope` 过滤，并将非 Claude 角色模型无状态编码为
+/// Claude Desktop 认可的安全路由 ID，避免触发客户端 fail-all 校验拒收整组模型。
+pub async fn list_claude_desktop_models(State(state): State<ServerState>, headers: HeaderMap) -> Response {
+    let scope = if headers.contains_key("x-api-key") || headers.contains_key(axum::http::header::AUTHORIZATION) {
+        match super::model_access::authenticate(&headers, "") {
+            Ok(access) => access.scope,
+            Err(error) => return error.payload_response(),
+        }
+    } else { None };
+    let body = crate::server::core::providers::catalog::models_response(state.store(), scope.as_ref());
+    spawn_catalog_refresh(&state);
+    json_response(crate::server::core::claude_desktop_models::desktop_models_view(&body))
 }
 
 /// 把聚合目录的 OpenAI 形态转成 Anthropic 原生列表形态。
@@ -457,6 +477,14 @@ fn anthropic_models_view(body: &Value) -> Value {
         "last_id": last,
     })
 }
+
+/// `count_tokens` 的请求体上限。
+///
+/// 客户端发来的是它准备发给 `/v1/messages` 的同一份请求：整段上下文，长上下文
+/// 加 base64 图片时有好几 MB。上限取太小会把这类客户端打成 413，所以与管理面
+/// 的 [`crate::server::http::MAX_BODY_SIZE`] 同为 32 MiB；但它不转发上游，没有谁
+/// 替它表达上限，这个数只能由网关自己给（挂在路由上，见 `gateway_router`）。
+pub const MAX_COUNT_TOKENS_BYTES: usize = 32 * 1024 * 1024;
 
 /// POST /v1/messages/count_tokens
 ///

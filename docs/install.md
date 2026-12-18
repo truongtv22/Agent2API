@@ -106,15 +106,15 @@ cd agent2api-server-linux-amd64      # 或解包后的目录名
 sudo bash install.sh
 ```
 
-脚本会：建 `agent2api` 系统账号（不允许登录）、装程序到 `/opt/agent2api`、数据落
-`/var/lib/agent2api`、配置写到 `/etc/agent2api/agent2api.env`、装 systemd 单元并
-`enable + start`。
+脚本会：默认以**当前登录账号**运行（不新建无登录系统账号；通过 `sudo` 运行自动取当前登录用户，直接 `root` 登录则取 `root`；也可用 `sudo bash install.sh --user <用户名>` 指定其他已有登录账号），装程序到 `/opt/agent2api`、数据落 `/var/lib/agent2api`、配置写到 `/etc/agent2api/agent2api.env`、装 systemd 单元并 `enable + start`。
+
+服务仅放行数据目录与该用户主目录的读写权限（程序目录、系统目录与其他用户主目录仍保持只读保护），装完即支持**远程切换客户端账号、远程配置服务器客户端、安装 MCP/Skill 与服务器直连用量采集**。如需完全隔离部署，建议使用 Docker。
 
 ```bash
-# 升级（保留数据与配置，旧二进制备份为 .bak）
+# 升级（保留数据与配置，旧二进制备份为 .bak；旧版隔离模式安装会自动无损迁移至当前登录账号）
 sudo bash install.sh --upgrade
 
-# 卸载（保留数据）；加 --purge 连数据与配置一起删
+# 卸载（保留数据）；加 --purge 连数据与配置一起删（绝不删除个人登录账号）
 sudo bash install.sh --uninstall
 
 # 日常管理
@@ -127,9 +127,9 @@ journalctl -u agent2api -f
 再退出，SSE 长连接不会被打断）都已配好。配置改 `/etc/agent2api/agent2api.env`
 后 `systemctl restart agent2api` 生效。
 
-> **systemd 一键更新**：标准安装已包含受限升级程序，面板点击「一键更新」并确认后，会下载、独立核验官方校验值、备份替换、重启并确认新版服务。账号与配置保留，网关继续以普通账号运行，程序目录仍由 root 保护。
+> **systemd 一键更新**：标准安装均包含受限升级程序，面板点击「一键更新」并确认后，会下载、独立核验官方校验值、备份替换、重启并确认新版服务。服务运行账号、账号数据与配置均保持不变，程序目录始终由 root 保护。
 >
-> 旧安装先下载包含本功能的新版服务端包，在新包目录执行一次 `sudo bash install.sh --upgrade`，补装升级组件后即可使用。自定义服务账号或安装路径不会被脚本强行改写，继续使用原部署方式升级。`AGENT2API_SYSTEMD_UPDATE=0` 可关闭面板入口；停用 `agent2api-updater.socket` 可停用升级组件。`AGENT2API_SELF_UPDATE` 仍为 Docker 专用，不要在裸机开启。
+> 早期以隔离账号 `agent2api` 安装的机器，面板仍可正常一键更新；若需自动迁移到当前登录账号以解锁远程客户端功能，下载新版服务端包后在解压目录执行一次 `sudo bash install.sh --upgrade` 即可（保留全部账号与配置）。非官方受管的自定义服务账号或安装路径不会被脚本强行改写，继续使用原部署方式升级。`AGENT2API_SYSTEMD_UPDATE=0` 可关闭面板入口；停用 `agent2api-updater.socket` 可停用升级组件。`AGENT2API_SELF_UPDATE` 仍为 Docker 专用，不要在裸机开启。
 >
 > 更新组件通过本机 socket 工作，不开放网络端口。发布策略与校验信息只从官网取得；独立校验需要代理时，可在 `/etc/agent2api/updater.env` 设置 `HTTPS_PROXY`。替换失败会还原；新版启动未确认成功时保留 `/opt/agent2api/.before-update-*` 恢复文件并报告失败，不自动回退数据库。
 
@@ -158,10 +158,22 @@ http://<服务器IP>:3065/
 | `AGENT2API_PROXY_API_KEY` | 预置一把网关 Key，跳过「面板里建第一把」 |
 | `AGENT2API_PROXY_HOME` | 数据目录 |
 | `AGENT2API_HOST` / `AGENT2API_PROXY_PORT` | 监听地址（默认 `0.0.0.0`）/ 端口（默认 `3065`） |
+| `AGENT2API_TLS_CERT` / `AGENT2API_TLS_KEY` | PEM 证书链和未加密私钥路径。同时设置后网关和面板都用 HTTPS，端口不变。两项均留空时仍用 HTTP，缺一项或加载失败时拒绝启动。 |
+| `AGENT2API_TRUSTED_PROXIES` | 可信反代 IP/CIDR 白名单（逗号分隔，如 `127.0.0.1/32,10.0.0.0/8`）。默认留空不信任转发头；仅直连对端命中白名单时从 `X-Forwarded-For` 自右向左解析真实客户端 IP |
+| `AGENT2API_GATEWAY_MAX_BODY_BYTES` | 推理请求体上限（正整数字节数，默认不限）。超限返回 413。 |
 | `AGENT2API_PANEL_PORT` | 面板分端口：管理面单独监听该端口，主端口只留 `/v1/*` |
 | `AGENT2API_ALLOW_NO_KEY` | 置 `1` 关闭 fail-closed（仅纯内网） |
 | `AGENT2API_LOG_FILE` | 日志文件路径，默认 `{数据目录}/logs/server.log` |
 | `AGENT2API_VERBOSE` | 置 `1` 打开 debug 日志 |
+| `AGENT2API_BUN_PATH` | 指定本机 Bun 可执行文件绝对路径（需 1.2.0+），用于运行第三方兼容脚本插件，优先级高于界面配置 |
+| `AGENT2API_AGY_MAX_POOLED_PROCS` | Antigravity `agy acp` 空闲进程池上限（默认 `4`，范围 0~64；设为 `0` 时空闲进程用完即关） |
+| `AGENT2API_AGY_IDLE_TTL_SECS` | Antigravity `agy acp` 空闲进程超时回收时间（秒，默认 `180`，范围 10~3600） |
+
+**HTTPS**
+
+- 启用后原端口只接受 HTTPS，HTTP 请求会断开，不会自动跳转。请把浏览器书签、AI 客户端和手机 App 里的地址从 `http://` 改成 `https://`。本机 Agent 使用 `https://127.0.0.1` 时，客户端必须信任证书，且证书需覆盖该 IP。
+- 服务端每 30 秒检查一次文件，Unix 下也可发送 `SIGHUP` 立即检查。新证书与私钥匹配后才用于新连接。换证失败时保留旧证书并重试，已有连接不受影响。Docker 请只读挂载整个证书目录（如 `./certs:/tls:ro`），让容器能看到续签时替换的文件。
+- Linux 上，`install.sh` 默认用当前登录账号运行 systemd 服务。若该账号无法读取 Certbot 的 `/etc/letsencrypt/live` 或 `archive` 目录，请在续签后将证书链和私钥部署到服务账号可读的专用目录（如 `/etc/agent2api/tls`），限制私钥读取权限。只有启用 HTTPS 后服务才处理 `SIGHUP`，HTTP 模式下发送该信号默认会终止进程。
 
 Linux 写在 `/etc/agent2api/agent2api.env`；Windows 改服务注册表的
 `HKLM\SYSTEM\CurrentControlSet\Services\Agent2API\Environment`（`install-service.ps1`
@@ -206,11 +218,17 @@ services:
 | `AGENT2API_ADMIN_USER` + `AGENT2API_ADMIN_PASSWORD` | 预置管理员账号密码（密码明文填，启动时自动转哈希）；不填走面板注册 |
 | `AGENT2API_PANEL_PORT` | 面板分端口：设后面板（界面 + `/api/*`）单独监听该端口，公网只映射主端口即可把管理面留在内网（面板端口绑回环，写 `127.0.0.1:3066:3066`） |
 | `AGENT2API_HOST` / `AGENT2API_PROXY_PORT` | 监听地址（默认 `0.0.0.0`）/ 端口（默认 `3065`） |
+| `AGENT2API_TLS_CERT` / `AGENT2API_TLS_KEY` | PEM 证书链和未加密私钥路径。同时设置后网关和面板都用 HTTPS，端口不变。两项均留空时仍用 HTTP，缺一项或加载失败时拒绝启动。 |
+| `AGENT2API_TRUSTED_PROXIES` | 可信反代 IP/CIDR 白名单（逗号分隔，如 `127.0.0.1/32,10.0.0.0/8`）。默认留空不信任转发头；仅直连对端命中白名单时从 `X-Forwarded-For` 自右向左解析真实客户端 IP |
+| `AGENT2API_GATEWAY_MAX_BODY_BYTES` | 推理请求体上限（正整数字节数，默认不限）。超限返回 413。 |
 | `AGENT2API_ALLOW_NO_KEY` | 置 `1` 关闭 fail-closed（未配 Key 也放行 `/v1`，仅限纯内网） |
 | `AGENT2API_CAPTCHA_ENABLED` | 登录页人机验证：默认 `1` 开启，`0` 关闭 |
+| `TZ` | 容器进程时区（默认 `Asia/Shanghai`）：报表/请求日志按天切分、账号预热、积分日报、Key 用量与限速窗口、日志保留都跟随它。非中国区请显式设为 `UTC` 等；改动会平移这些按天边界（升级时属行为变更） |
 | `AGENT2API_SELF_UPDATE` | 容器内的更新入口：默认 `1` 开启（面板可「下载并更新」）；置 `0` 关闭，只走手动升级 |
 | `AGENT2API_IMAGE_CACHE_MB` | 生成图片的内存下载缓存上限（MiB，默认 `128`，范围 8~4096）。写坏 / 越界回落默认值 |
 | `AGENT2API_IMAGE_COMPRESS_CACHE_MB` | 会话图片压缩结果的内存缓存上限（MiB，默认 `128`，范围 8~4096，口径同上） |
+| `AGENT2API_AGY_MAX_POOLED_PROCS` | Antigravity `agy acp` 空闲进程池上限（默认 `4`，范围 0~64；设为 `0` 时空闲进程用完即关） |
+| `AGENT2API_AGY_IDLE_TTL_SECS` | Antigravity `agy acp` 空闲进程超时回收时间（秒，默认 `180`，范围 10~3600） |
 
 软件与插件更新只通过 [Agent2API 官网](https://agent2api.dev/downloads) 检查版本和下载安装包，不再支持自定义更新源或 GitHub 加速源，也不需要 GitHub 令牌。连接官网的出网代理仍可在「更新设置」中选择。
 
@@ -281,6 +299,49 @@ print(resp.choices[0].message.content)
 
 桌面安装包带有网页面板资源 `ui/`。开启「同时开放网页管理面板」后，能连接到网关的设备可用浏览器登录管理，访问范围与网关相同；关闭此项只停止提供网页界面，不影响 API 转发与本机桌面管理。**桌面窗口使用独立的本机会话，不需要额外网页登录**；浏览器访问面板时需要管理员账号登录。
 
+### 反向代理（Nginx）
+
+若通过 Nginx 暴露面板或网关，除调大 `proxy_read_timeout` 外，还需注意：
+
+- **面板实时推送（`/api/panel/events`）必须关闭缓冲与 gzip 压缩**：服务端每 15 秒发送一次心跳并已下发 `X-Accel-Buffering: no` 与 `Cache-Control: no-cache, no-store, no-transform`，但若 Nginx 启用了 `gzip on`（或前置 CDN/反代启用了响应缓冲与压缩），小块事件流仍会被攒在缓冲区里，导致前端超时反复重连。
+- **保持 `/health` 原样转发**：面板会定期探测 `/health` 返回的 JSON 状态；若反代拦截、改写或未转发 `/health`，顶部会反复提示「未连接上服务器」。拆端口部署（设置 `AGENT2API_PANEL_PORT`）时，面板端口同样提供 `/health`（`3.6.3` 及更早版本未在面板端口挂载该路径，需在面板反代中将 `location = /health` 单独转发至网关端口）。
+- **透传真实客户端 IP（按需开启）**：网关默认只读取直连对端 IP，绝不默认信任 `X-Forwarded-For` 等请求头以防伪造；经同机或内网 Nginx 反代时，可为网关进程配置 `AGENT2API_TRUSTED_PROXIES`（例如同机填 `127.0.0.1/32`，容器网桥按实际代理 IP/CIDR 填写，多跳代理按白名单自右向左剥离，不单独读取 `X-Real-IP`）。仅将确认为受控反代的地址加入白名单。
+
+参考配置：
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:3065;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $http_connection;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+}
+
+# 面板 SSE 实时推送：关闭缓冲与 gzip，避免心跳被攒住
+location = /api/panel/events {
+    proxy_pass http://127.0.0.1:3065;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_buffering off;
+    proxy_cache off;
+    gzip off;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+}
+```
+
+> 若 Nginx 前面还有 CDN、WAF 或多层反代，同样需要为 `/api/panel/events`（以及 `/v1/` 流式接口）关闭缓冲和压缩。
+
 ## 手机端
 
 手机端有三种形态，按需要选：
@@ -324,7 +385,7 @@ print(resp.choices[0].message.content)
 
 **APK 的已知限制**：
 
-- 不写协议时默认走 `http://` 局域网地址，明文。风险面是「同一局域网内可嗅探」，网关本身仍然要管理员登录。想消除的话给网关配 TLS（反代或隧道都行），在 App 里填 `https://` 地址即可 —— 协议会被原样保留，证书无效时探活会直接失败。
+- 不写协议时默认走 `http://` 局域网地址，明文。风险面是「同一局域网内可嗅探」，网关本身仍然要管理员登录。想消除的话给网关配 TLS（可用原生 HTTPS、反代或隧道），在 App 里填 `https://` 地址即可 —— 协议会被原样保留，证书无效时探活会直接失败。
 - 界面随 APK 版本走，不随网关升级。网关升级后如果新增了页面，要装新版 APK 才看得到；纯数据变化不受影响。
 
 ### 安装 IPA（iOS）

@@ -54,6 +54,14 @@ pub const CLIENTS: &[ClientDef] = &[
         docs: "https://code.claude.com/docs/en/settings",
     },
     ClientDef {
+        id: "claude-desktop", name: "Claude Desktop", vendor: "Anthropic", hue: 28, letter: "CD",
+        icon: "claude-desktop.svg", icon_full: false, format: ConfigFormat::Json, binaries: &[],
+        behavior: "single", protocols: &["anthropic"], writable: true, gateway: true,
+        models: true, effort: false, default_model: true, toggle: false, env_key: false,
+        needs_restart: true, note: "写入 Claude Desktop 第三方配置（3P profile），与官方登录隔离；接入本网关支持任意模型与路由组（含 1M 上下文），删除配置可恢复官方登录，切换后需完全重启 Claude Desktop。",
+        docs: "https://claude.ai/download",
+    },
+    ClientDef {
         id: "codex", name: "Codex", vendor: "OpenAI", hue: 160, letter: "CX",
         icon: "codex.png", icon_full: true, format: ConfigFormat::Toml, binaries: &["codex"],
         behavior: "single", protocols: &["responses"], writable: true, gateway: true,
@@ -80,9 +88,9 @@ pub const CLIENTS: &[ClientDef] = &[
     ClientDef {
         id: "zcode", name: "ZCode", vendor: "Z.ai", hue: 265, letter: "ZC",
         icon: "zcode.png", icon_full: true, format: ConfigFormat::Json, binaries: &["zcode"],
-        behavior: "providers", protocols: &["openai_chat", "responses", "anthropic"], writable: true, gateway: true,
+        behavior: "providers", protocols: &["openai_chat", "responses", "anthropic", "gemini"], writable: true, gateway: true,
         models: true, effort: false, default_model: false, toggle: true, env_key: false,
-        needs_restart: true, note: "提供商及模型可并存；本页不把提供商排序当作会话默认模型。",
+        needs_restart: true, note: "提供商及模型可并存；Gemini 协议需要 ZCode 4.2.0+，本页不把提供商排序当作会话默认模型。",
         docs: "https://zcode.ai/",
     },
     ClientDef {
@@ -96,9 +104,9 @@ pub const CLIENTS: &[ClientDef] = &[
     ClientDef {
         id: "gemini-cli", name: "Gemini CLI", vendor: "Google", hue: 220, letter: "GM",
         icon: "gemini-cli.svg", icon_full: true, format: ConfigFormat::JsonEnv, binaries: &["gemini"],
-        behavior: "single", protocols: &["gemini"], writable: true, gateway: false,
+        behavior: "single", protocols: &["gemini"], writable: true, gateway: true,
         models: false, effort: false, default_model: true, toggle: false, env_key: false,
-        needs_restart: true, note: "可管理 Gemini API 直连配置；本网关尚无 Gemini 原生入口，不能接入本网关。",
+        needs_restart: true, note: "支持接入本网关或管理 Gemini API 直连配置。",
         docs: "https://geminicli.com/docs/reference/configuration/",
     },
     ClientDef {
@@ -134,6 +142,14 @@ pub const CLIENTS: &[ClientDef] = &[
         docs: "https://github.com/deepseek-ai/deepseek-harness",
     },
     ClientDef {
+        id: "hermes", name: "Hermes Agent", vendor: "Nous Research", hue: 38, letter: "HM",
+        icon: "hermes.svg", icon_full: true, format: ConfigFormat::Yaml, binaries: &["hermes"],
+        behavior: "providers", protocols: &["openai_chat", "responses", "anthropic"], writable: true, gateway: true,
+        models: true, effort: false, default_model: true, toggle: false, env_key: true,
+        needs_restart: false, note: "管理 Hermes Agent 的 config.yaml（model 与 providers）及同目录 .env 密钥；支持多提供商并存与多 Profile 切换，保留 YAML 注释与其它设置。",
+        docs: "https://github.com/NousResearch/hermes-agent",
+    },
+    ClientDef {
         id: "qoder", name: "Qoder CLI", vendor: "Alibaba", hue: 195, letter: "QD",
         icon: "qoder.png", icon_full: true, format: ConfigFormat::Json, binaries: &["qodercli", "qoderclicn"],
         behavior: "readonly", protocols: &[], writable: false, gateway: false,
@@ -148,6 +164,22 @@ pub const CLIENTS: &[ClientDef] = &[
         models: false, effort: false, default_model: false, toggle: false, env_key: false,
         needs_restart: true, note: "可读取原生模型选择；没有经过验证的任意网关基址字段，暂不开放写入。",
         docs: "https://cursor.com/docs/cli/reference/configuration",
+    },
+    ClientDef {
+        id: "antigravity", name: "Antigravity", vendor: "Google", hue: 220, letter: "AG",
+        icon: "antigravity.png", icon_full: false, format: ConfigFormat::Json, binaries: &["agy", "antigravity"],
+        behavior: "readonly", protocols: &[], writable: false, gateway: false,
+        models: false, effort: false, default_model: false, toggle: false, env_key: false,
+        needs_restart: true, note: "使用 Google 官方账号与内置模型，不提供自定义网关地址；当前支持检测桌面端与 CLI 安装状态，并管理用户级提示词、Skill 与 MCP。",
+        docs: "https://antigravity.google/docs/getting-started",
+    },
+    ClientDef {
+        id: "vscode-copilot", name: "VS Code Copilot", vendor: "GitHub", hue: 205, letter: "VC",
+        icon: "vscode-copilot.svg", icon_full: true, format: ConfigFormat::Jsonc, binaries: &["code", "code-insiders"],
+        behavior: "providers", protocols: &["openai_chat", "responses", "anthropic"], writable: true, gateway: true,
+        models: true, effort: true, default_model: false, toggle: false, env_key: false,
+        needs_restart: true, note: "写入 VS Code 聊天自定义接口配置（chatLanguageModels.json），保留原有 Copilot 会员与其它提供商设置；实际对话模型在 VS Code 聊天选择器中切换。",
+        docs: "https://code.visualstudio.com/docs/copilot/customization/language-models",
     },
 ];
 

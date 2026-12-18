@@ -46,6 +46,16 @@ pub struct AttemptDetail {
     pub body_bytes: Option<i64>,
     #[serde(rename = "errorPolicy", default, skip_serializing_if = "Option::is_none")]
     pub error_policy: Option<Value>,
+    #[serde(rename = "parallelBatch", default, skip_serializing_if = "Option::is_none")]
+    pub parallel_batch: Option<String>,
+    #[serde(rename = "parallelOutcome", default, skip_serializing_if = "Option::is_none")]
+    pub parallel_outcome: Option<String>,
+    #[serde(rename = "proxyMode", default, skip_serializing_if = "Option::is_none")]
+    pub proxy_mode: Option<String>,
+    #[serde(rename = "proxyLabel", default, skip_serializing_if = "Option::is_none")]
+    pub proxy_label: Option<String>,
+    #[serde(rename = "proxyAddr", default, skip_serializing_if = "Option::is_none")]
+    pub proxy_addr: Option<String>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -83,7 +93,7 @@ impl RequestTelemetry {
     /// 与特殊请求路由的改写记录（`compactRoute` / `titleRoute`）。它们在选路
     /// 之前就已确定，而选路会在每轮重试时整份覆盖 —— 不在这里搬过去，
     /// 回放页就只剩最后一次的选路结果，看不到「这条请求被改写过模型」。
-    const PRESERVED: &'static [&'static str] = &["visionCompatibility", "compactRoute", "titleRoute", "errorPolicyConfig"];
+    const PRESERVED: &'static [&'static str] = &["visionCompatibility", "compactRoute", "titleRoute", "errorPolicyConfig", "parallel"];
 
     pub fn set_route_decision(&self, mut decision: Value) {
         let mut guard = self.lock();
@@ -138,13 +148,48 @@ impl RequestTelemetry {
             .and_then(|entry| entry.get("reason")).and_then(Value::as_str).unwrap_or("");
         let reason = truncate_chars(reason, MAX_ATTEMPT_NOTICE_CHARS);
         let sticky_hit = guard.route.as_ref().and_then(|route| route.get("stickyHit")).and_then(Value::as_bool).unwrap_or(false);
+        let pending_notice = self.take_pending_queue_notice().map(|text| truncate_chars(&text, MAX_ATTEMPT_NOTICE_CHARS));
         guard.attempts_detail.push(AttemptDetail {
             provider: provider.to_string(), account: truncate_chars(account, MAX_ATTEMPT_ACCOUNT_CHARS),
             account_id, candidate_id, member_id, model: String::new(), reasoning: String::new(), reason, sticky_hit,
             started_at: Some(crate::server::logging::now_ms()), response_at: None, finished_at: None,
-            status: None, error: None, retries: Vec::new(), notice: None, body_bytes: None, error_policy: None,
+            status: None, error: None, retries: Vec::new(), notice: pending_notice, body_bytes: None, error_policy: None,
+            parallel_batch: None, parallel_outcome: None,
+            proxy_mode: None, proxy_label: None, proxy_addr: None,
         });
         self.enter_phase(&mut guard, LogPhase::Waiting);
         self.flush_live(&guard);
+    }
+
+    pub fn note_attempt_proxy(&self, proxy: Option<&crate::server::core::proxies::ResolvedProxy>) {
+        let mut guard = self.lock();
+        let Some(last) = guard.current_attempt_mut() else { return };
+        match proxy {
+            None => {
+                last.proxy_mode = Some("direct".to_string());
+                last.proxy_label = None;
+                last.proxy_addr = None;
+            }
+            Some(resolved) => {
+                let mode = match resolved.source.as_str() {
+                    "global" | "system" => "global",
+                    _ => "account",
+                };
+                last.proxy_mode = Some(mode.to_string());
+                let label = resolved.label.trim();
+                last.proxy_label = (!label.is_empty()).then(|| truncate_chars(label, MAX_ATTEMPT_ACCOUNT_CHARS));
+                let host = resolved.host.trim();
+                if !host.is_empty() {
+                    let proto = if resolved.protocol.trim().is_empty() { "http" } else { resolved.protocol.trim() };
+                    let addr = match resolved.port {
+                        Some(port) => format!("{proto}://{host}:{port}"),
+                        None => format!("{proto}://{host}"),
+                    };
+                    last.proxy_addr = Some(truncate_chars(&addr, MAX_ATTEMPT_NOTICE_CHARS));
+                } else {
+                    last.proxy_addr = None;
+                }
+            }
+        }
     }
 }

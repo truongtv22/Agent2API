@@ -15,18 +15,18 @@
 //! 推进总量会让「各维之和 = 当天总量」变成两处维护。一天只有一行、数组通常
 //! 几十条，一个事务里读-改-写的代价可以接受。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use rusqlite::{params, Connection};
 
 use super::record::{AccountAccum, DailyEntry, ModelAccum, ProviderAccum};
-use super::source::{ApiKeyAccum, ClientAccum};
+use super::source::{ApiKeyAccum, ClientAccum, ClientIpAccum};
 
 /// `request_daily` 的列顺序（所有 SELECT 都按这个顺序取，`decode_daily`
 /// 依赖它；不写 `SELECT *` 的理由同 `sql::REQUEST_COLUMNS`）
 const DAILY_COLUMNS: &str = "date, requests, successful, tokens, cache_hit_tokens, \
      cache_input_tokens, model_tokens, provider_stats, account_stats, client_stats, api_key_stats, \
-     source_stats_version, cost_usd, unpriced_requests";
+     source_stats_version, cost_usd, unpriced_requests, client_ip_stats";
 
 /// JSON 数组列 → `Vec<T>`。解析失败或内容不是数组时退化成空表。
 ///
@@ -59,11 +59,132 @@ fn decode_daily(row: &rusqlite::Row<'_>) -> rusqlite::Result<DailyEntry> {
         provider_stats: decode_accum::<ProviderAccum>(&provider_stats),
         account_stats: decode_accum::<AccountAccum>(&account_stats),
         client_stats: decode_accum::<ClientAccum>(&row.get::<_, String>(9)?),
+        client_ip_stats: decode_accum::<ClientIpAccum>(&row.get::<_, Option<String>>(14)?.unwrap_or_default()),
         api_key_stats: decode_accum::<ApiKeyAccum>(&row.get::<_, String>(10)?),
         source_stats_version: row.get(11)?,
         cost_usd: row.get::<_, Option<f64>>(12)?.unwrap_or(0.0),
         unpriced_requests: row.get::<_, Option<i64>>(13)?.unwrap_or(0),
     })
+}
+
+/// 仅读取来源明细视图（`view=sourceDetail`）所需的 8 个轻量列，跳过模型 / 提供商 / 账号 / IP 等
+/// 无关 JSON 列解析；当 `range` 给定 `[start, end]` 时按主键 `date` 只读目标区间，避免每次
+/// 读出并反序列化整张 `request_daily` 表。
+pub(super) fn select_daily_sources(
+    conn: &Connection,
+    range: Option<(&str, &str)>,
+) -> rusqlite::Result<BTreeMap<String, DailyEntry>> {
+    const SOURCE_COLUMNS: &str = "date, requests, successful, tokens, client_stats, api_key_stats, cost_usd, unpriced_requests";
+    let mut out = BTreeMap::new();
+    let decode = |row: &rusqlite::Row<'_>| -> rusqlite::Result<DailyEntry> {
+        let mut day = DailyEntry::new(row.get(0)?);
+        day.requests = row.get(1)?;
+        day.successful = row.get(2)?;
+        day.tokens = row.get(3)?;
+        day.client_stats = decode_accum::<ClientAccum>(&row.get::<_, String>(4)?);
+        day.api_key_stats = decode_accum::<ApiKeyAccum>(&row.get::<_, String>(5)?);
+        day.cost_usd = row.get::<_, Option<f64>>(6)?.unwrap_or(0.0);
+        day.unpriced_requests = row.get::<_, Option<i64>>(7)?.unwrap_or(0);
+        Ok(day)
+    };
+    if let Some((start, end)) = range {
+        let sql = format!(
+            "SELECT {SOURCE_COLUMNS} FROM request_daily WHERE date >= ?1 AND date <= ?2 ORDER BY date ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(params![start, end])?;
+        while let Some(row) = rows.next()? {
+            let day = decode(row)?;
+            out.insert(day.date.clone(), day);
+        }
+    } else {
+        let sql = format!("SELECT {SOURCE_COLUMNS} FROM request_daily ORDER BY date ASC");
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let day = decode(row)?;
+            out.insert(day.date.clone(), day);
+        }
+    }
+    Ok(out)
+}
+
+/// 供筛选下拉排序使用的按日累计频次（仅反序列化键与 `requests`，跳过所有嵌套明细数组）。
+#[derive(Default)]
+pub(super) struct DailyFilterCounts {
+    pub models: HashMap<String, i64>,
+    pub providers: HashMap<String, i64>,
+    pub clients: HashMap<String, i64>,
+    pub api_keys: HashMap<(String, String), i64>,
+}
+
+#[derive(serde::Deserialize)]
+struct ModelCountRow {
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    requests: i64,
+}
+
+#[derive(serde::Deserialize)]
+struct ProviderCountRow {
+    #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    requests: i64,
+}
+
+#[derive(serde::Deserialize)]
+struct ClientCountRow {
+    #[serde(default)]
+    client: String,
+    #[serde(default)]
+    requests: i64,
+}
+
+#[derive(serde::Deserialize)]
+struct ApiKeyCountRow {
+    #[serde(rename = "apiKeySource", default)]
+    source: String,
+    #[serde(rename = "apiKeyId", default)]
+    id: String,
+    #[serde(default)]
+    requests: i64,
+}
+
+pub(super) fn select_filter_counts(conn: &Connection) -> rusqlite::Result<DailyFilterCounts> {
+    let mut stmt = conn.prepare(
+        "SELECT model_tokens, provider_stats, client_stats, api_key_stats FROM request_daily",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut out = DailyFilterCounts::default();
+    while let Some(row) = rows.next()? {
+        let models_json: String = row.get(0)?;
+        for item in decode_accum::<ModelCountRow>(&models_json) {
+            if !item.model.is_empty() && item.requests > 0 {
+                *out.models.entry(item.model).or_default() += item.requests;
+            }
+        }
+        let providers_json: String = row.get(1)?;
+        for item in decode_accum::<ProviderCountRow>(&providers_json) {
+            if !item.provider.is_empty() && item.requests > 0 {
+                *out.providers.entry(item.provider).or_default() += item.requests;
+            }
+        }
+        let clients_json: String = row.get(2)?;
+        for item in decode_accum::<ClientCountRow>(&clients_json) {
+            if !item.client.is_empty() && item.requests > 0 {
+                *out.clients.entry(item.client).or_default() += item.requests;
+            }
+        }
+        let keys_json: String = row.get(3)?;
+        for item in decode_accum::<ApiKeyCountRow>(&keys_json) {
+            if item.requests > 0 {
+                *out.api_keys.entry((item.source, item.id)).or_default() += item.requests;
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// 全部聚合行 → `BTreeMap`（报表的纯函数要的就是这个形状）。
@@ -111,8 +232,8 @@ pub(super) fn upsert_daily(conn: &Connection, day: &DailyEntry) -> rusqlite::Res
     conn.execute(
         "INSERT INTO request_daily (date, requests, successful, tokens, cache_hit_tokens, \
          cache_input_tokens, model_tokens, provider_stats, account_stats, client_stats, api_key_stats, \
-         source_stats_version, cost_usd, unpriced_requests) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
+         source_stats_version, cost_usd, unpriced_requests, client_ip_stats) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) \
          ON CONFLICT(date) DO UPDATE SET requests = excluded.requests, \
          successful = excluded.successful, tokens = excluded.tokens, \
          cache_hit_tokens = excluded.cache_hit_tokens, \
@@ -120,7 +241,8 @@ pub(super) fn upsert_daily(conn: &Connection, day: &DailyEntry) -> rusqlite::Res
          model_tokens = excluded.model_tokens, provider_stats = excluded.provider_stats, \
          account_stats = excluded.account_stats, client_stats = excluded.client_stats, \
          api_key_stats = excluded.api_key_stats, source_stats_version = excluded.source_stats_version, \
-         cost_usd = excluded.cost_usd, unpriced_requests = excluded.unpriced_requests",
+         cost_usd = excluded.cost_usd, unpriced_requests = excluded.unpriced_requests, \
+         client_ip_stats = excluded.client_ip_stats",
         params![
             day.date,
             day.requests,
@@ -136,6 +258,7 @@ pub(super) fn upsert_daily(conn: &Connection, day: &DailyEntry) -> rusqlite::Res
             day.source_stats_version,
             day.cost_usd,
             day.unpriced_requests,
+            encode_accum(&day.client_ip_stats),
         ],
     )?;
     Ok(())
@@ -161,4 +284,53 @@ pub(super) fn count_daily(conn: &Connection) -> rusqlite::Result<usize> {
 /// 清空全部聚合行（`clear()` 用）
 pub(super) fn delete_all_daily(conn: &Connection) -> rusqlite::Result<usize> {
     conn.execute("DELETE FROM request_daily", [])
+}
+
+/// 为历史日报中尚未记录 `provider` 的账号补查所属提供商：
+/// 先查 `accounts` 表（主键定位，覆盖已启用及插件停用/隐藏的账号），
+/// 未命中时再按 `idx_requests_account_ts` 查最近一条带提供商的明细（覆盖已删除账号）。
+pub(super) fn resolve_account_providers(
+    conn: &Connection,
+    account_ids: &[String],
+) -> rusqlite::Result<HashMap<String, String>> {
+    let mut out = HashMap::new();
+    if account_ids.is_empty() {
+        return Ok(out);
+    }
+    let mut stmt_account = conn
+        .prepare("SELECT provider FROM accounts WHERE id = ?1 LIMIT 1")
+        .ok();
+    let mut stmt_request = conn
+        .prepare(
+            "SELECT provider FROM requests \
+             WHERE account_id = ?1 AND provider <> '' AND provider <> 'local-direct' \
+             ORDER BY ts DESC LIMIT 1",
+        )
+        .ok();
+    for id in account_ids {
+        let trimmed = id.trim();
+        if trimmed.is_empty() || out.contains_key(trimmed) {
+            continue;
+        }
+        let from_account = stmt_account.as_mut().and_then(|stmt| {
+            stmt.query_row(params![trimmed], |row| row.get::<_, String>(0))
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty() && value != "local-direct")
+        });
+        if let Some(provider) = from_account {
+            out.insert(trimmed.to_string(), provider);
+            continue;
+        }
+        let from_request = stmt_request.as_mut().and_then(|stmt| {
+            stmt.query_row(params![trimmed], |row| row.get::<_, String>(0))
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty() && value != "local-direct")
+        });
+        if let Some(provider) = from_request {
+            out.insert(trimmed.to_string(), provider);
+        }
+    }
+    Ok(out)
 }

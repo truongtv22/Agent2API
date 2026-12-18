@@ -1,12 +1,16 @@
-use axum::{body::Bytes, extract::{OriginalUri, Query, State}, http::HeaderMap, response::Response};
+use axum::{body::Bytes, extract::{OriginalUri, Path, Query, State}, http::HeaderMap, response::Response};
 use serde_json::{json, Value};
 use crate::server::{errors::management_error, http::{ok_json, parse_body}, ServerState};
 
-pub async fn callback(State(state): State<ServerState>, OriginalUri(uri): OriginalUri,
-    headers: HeaderMap, Query(query): Query<std::collections::HashMap<String, String>>) -> Response {
+async fn dispatch_callback(state: ServerState, uri: axum::http::Uri, headers: HeaderMap, flow: &str) -> Response {
     use crate::server::core::login::callback_page;
 
-    let flow = query.get("state").map(String::as_str).unwrap_or("");
+    if flow.is_empty()
+        || flow.len() > 256
+        || !flow.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return callback_page::expired_response(None);
+    }
     let Some(task) = state.login().tasks().get(flow) else {
         return callback_page::expired_response(None);
     };
@@ -20,6 +24,17 @@ pub async fn callback(State(state): State<ServerState>, OriginalUri(uri): Origin
     };
     let result = state.login().submit_login_callback(flow, &callback).await;
     callback_page::submission_response(result, Some(&provider))
+}
+
+pub async fn callback(State(state): State<ServerState>, OriginalUri(uri): OriginalUri,
+    headers: HeaderMap, Query(query): Query<std::collections::HashMap<String, String>>) -> Response {
+    let flow = query.get("state").map(String::as_str).unwrap_or("");
+    dispatch_callback(state, uri, headers, flow).await
+}
+
+pub async fn callback_with_flow(State(state): State<ServerState>, Path(flow): Path<String>,
+    OriginalUri(uri): OriginalUri, headers: HeaderMap) -> Response {
+    dispatch_callback(state, uri, headers, &flow).await
 }
 
 pub async fn get(State(state): State<ServerState>, Query(query): Query<std::collections::HashMap<String, String>>) -> Response {
@@ -63,9 +78,7 @@ pub async fn submit(State(state): State<ServerState>, headers: HeaderMap, body: 
             return management_error(error.status_code, error.message);
         }
         let result = crate::spawn_task(async move {
-            let _operation = task.operation.try_lock().map_err(|_|
-                crate::server::errors::GatewayError::with_status(409, "当前登录步骤正在处理，请等待完成，不要重复提交"))?;
-            crate::server::core::login::managed::submit(&task, value).await
+            crate::server::core::login::managed::submit_with_lock(&task, value).await
         }).await;
         return match result {
             Ok(Ok(value)) => ok_json(value),

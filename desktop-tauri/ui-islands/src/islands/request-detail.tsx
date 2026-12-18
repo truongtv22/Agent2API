@@ -2,7 +2,7 @@ import * as React from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   Button, SegmentedControl, TooltipProvider,
-  Sheet, SheetBody, SheetContent, SheetFooter, SheetHeader, SheetTitle,
+  Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, DialogTitle,
   type SegmentedControlOption,
 } from '@ui'
 import { t } from '../i18n'
@@ -10,6 +10,7 @@ import {
   PreviewPane, RawPane, RequestDebugSwitch, hasDebugTraffic, extractFallbackPayloadText,
   type RawState, type DebugState, type DebugTraffic,
 } from './request-raw-panes'
+import { useSettings } from './settings-state'
 import type { RouteDecision } from './routing-types'
 import {
   RequestDetailPane,
@@ -133,6 +134,9 @@ function RequestDetail({
   const [rawHint, setRawHint] = React.useState('')
   const [actionHint, setActionHint] = React.useState('')
   const [terminate, setTerminate] = React.useState<TerminateState>('idle')
+  const { debug: debugSetting } = useSettings()
+  const debugOn = debugSetting.status === 'ready' ? debugSetting.on : null
+  const running = isRunning(detailRow)
 
   const aliveRef = React.useRef(true)
   const bodyRef = React.useRef<HTMLDivElement | null>(null)
@@ -182,6 +186,23 @@ function RequestDetail({
     return () => { aliveRef.current = false }
   }, [])
 
+  const fetchDetail = React.useCallback(async (activeTarget: ActiveTarget) => {
+    const { id, row, token } = activeTarget
+    const isStale = () => !aliveRef.current || token !== seq
+    const getDetail = api().getStatsRequestDetail
+    if (typeof getDetail !== 'function') return
+    const rowId = Number(row?.rowId)
+    const ts = Number(row?.ts)
+    const query: { rowId?: number; id?: string; ts?: number } = {}
+    if (Number.isFinite(rowId) && rowId > 0) query.rowId = rowId
+    if (id) query.id = id
+    if (Number.isFinite(ts) && ts > 0) query.ts = ts
+    if (!query.rowId && !query.id) return
+    const response = await getDetail(query)
+    if (isStale() || !isPlainObject(response)) return
+    setDetailRow(previous => ({ ...(previous || {}), ...(response as RequestRow), detailsLoaded: true }))
+  }, [])
+
   // 默认只拉取请求基础详情，不预加载预览正文和原始报文
   React.useEffect(() => {
     const { id, row, token } = target
@@ -189,22 +210,8 @@ function RequestDetail({
     const needsDetail = Boolean(row ? row.detailsLoaded === false && (row.rowId || id) : id)
 
     async function loadDetail() {
-      const getDetail = api().getStatsRequestDetail
-      if (typeof getDetail !== 'function') {
-        if (!isStale()) setDetailLoading(false)
-        return
-      }
       try {
-        const rowId = Number(row?.rowId)
-        const ts = Number(row?.ts)
-        const query: { rowId?: number; id?: string; ts?: number } = {}
-        if (Number.isFinite(rowId) && rowId > 0) query.rowId = rowId
-        if (id) query.id = id
-        if (Number.isFinite(ts) && ts > 0) query.ts = ts
-        if (!query.rowId && !query.id) return
-        const response = await getDetail(query)
-        if (isStale() || !isPlainObject(response)) return
-        setDetailRow(previous => ({ ...(previous || {}), ...(response as RequestRow), detailsLoaded: true }))
+        await fetchDetail(target)
       } catch {
         // 降级保留行内基础字段
       } finally {
@@ -214,7 +221,19 @@ function RequestDetail({
 
     if (needsDetail) void loadDetail()
     else setDetailLoading(false)
-  }, [target])
+  }, [target, fetchDetail])
+
+  // 请求仍在处理中时轮询状态，结束后自动补拉已切入但尚无记录的「预览对话 / 原始报文」
+  React.useEffect(() => {
+    if (!running) return
+    const { id, row } = target
+    if (!id && !(Number(row?.rowId) > 0)) return
+    const timer = window.setInterval(() => {
+      if (document.hidden) return
+      void fetchDetail(target).catch(() => { /* 忽略轮询瞬时错误 */ })
+    }, 2000)
+    return () => window.clearInterval(timer)
+  }, [running, target, fetchDetail])
 
   const loadRaw = React.useCallback(async () => {
     const { id, row, token } = target
@@ -232,16 +251,21 @@ function RequestDetail({
         setRaw({ error: t('预览响应格式异常，请重试'), retryable: true })
         return
       }
+      if (response.remoteLocalOnly === true) {
+        const msg = String(response.message ?? '').trim()
+        setRaw({ error: msg || t('对话原文仅保存在采集端电脑本地，请在原电脑客户端中查看'), retryable: false })
+        return
+      }
       const hasText = String(response.requestBody ?? '').trim() !== ''
         || String(response.responseBody ?? '').trim() !== ''
       setRaw(hasText ? { body: response, truncated: !!response.truncated } : 'gone')
     } catch (error) {
       if (isStale()) return
-      if (isNotFoundError(error)) {
-        setRaw('gone')
-      } else if (row?.origin === 'local_direct') {
+      if (row?.origin === 'local_direct') {
         const msg = errorMessage(error).trim()
         setRaw({ error: msg || t('未找到本机对话原文文件'), retryable: true })
+      } else if (isNotFoundError(error)) {
+        setRaw('gone')
       } else {
         setRaw({ error: t('预览读取失败：{error}', { error: errorMessage(error) }), retryable: true })
       }
@@ -301,6 +325,40 @@ function RequestDetail({
       void loadDebug()
     }
   }, [visitedTabs, debug, loadDebug])
+
+  const latestTabStateRef = React.useRef({ visitedTabs, raw, debug, loadRaw, loadDebug })
+  latestTabStateRef.current = { visitedTabs, raw, debug, loadRaw, loadDebug }
+  const prevRunningRef = React.useRef({ token: initialToken, running: isRunning(initialRow) })
+
+  React.useEffect(() => {
+    const prev = prevRunningRef.current
+    const finishedNow = prev.token === target.token && prev.running && !running
+    prevRunningRef.current = { token: target.token, running }
+    if (!finishedNow) return
+    const token = target.token
+    // 明细收尾先写主表再提交下游正文，稍等片刻再拉取避免撞上极短的落库间隙
+    const timer = window.setTimeout(() => {
+      if (!aliveRef.current || token !== seq) return
+      const current = latestTabStateRef.current
+      if (current.visitedTabs.has('preview') && current.raw === 'gone') {
+        void current.loadRaw()
+      }
+      if (current.visitedTabs.has('raw') && current.debug === 'gone') {
+        void current.loadDebug()
+      }
+    }, 250)
+    return () => window.clearTimeout(timer)
+  }, [target.token, running])
+
+  const refreshRaw = React.useCallback(() => {
+    if (running) void fetchDetail(target).catch(() => {})
+    void loadRaw()
+  }, [running, target, fetchDetail, loadRaw])
+
+  const refreshDebug = React.useCallback(() => {
+    if (running) void fetchDetail(target).catch(() => {})
+    void loadDebug()
+  }, [running, target, fetchDetail, loadDebug])
 
   const showRawTab = Boolean(target.id) && detailRow?.origin !== 'local_direct'
   const showRoute = hasRoute(detailRow)
@@ -403,17 +461,13 @@ function RequestDetail({
 
   return (
     <TooltipProvider delay={160}>
-      <Sheet open onOpenChange={next => { if (!next) onClose() }}>
-        <SheetContent
-          side='right'
-          showHandle={false}
-          className='w-[min(620px,92vw)]'
-        >
-          <SheetHeader className='gap-2'>
+      <Dialog open onOpenChange={next => { if (!next) onClose() }}>
+        <DialogContent className='h-[min(620px,calc(100dvh-48px))] w-[min(780px,calc(100vw-32px))] text-foreground'>
+          <DialogHeader className='shrink-0 gap-2'>
             <div className='flex min-w-0 flex-1 items-center gap-2.5'>
-              <SheetTitle className='truncate text-[15px] font-semibold text-foreground'>
+              <DialogTitle className='truncate text-[15px] font-semibold text-foreground'>
                 {t('请求详情')}
-              </SheetTitle>
+              </DialogTitle>
               {detailRow ? <StatusSummary row={detailRow} /> : null}
             </div>
             {canNav ? (
@@ -445,7 +499,7 @@ function RequestDetail({
                 </Button>
               </div>
             ) : null}
-          </SheetHeader>
+          </DialogHeader>
 
           <div className='flex shrink-0 flex-wrap items-center gap-2 border-b border-hairline px-5 py-2.5'>
             <SegmentedControl options={tabOptions} value={active} onValueChange={switchTab}
@@ -453,7 +507,7 @@ function RequestDetail({
             {detailRow?.origin !== 'local_direct' ? <RequestDebugSwitch /> : null}
           </div>
 
-          <SheetBody ref={bodyRef} className='gap-3.5 [scrollbar-gutter:stable]'>
+          <DialogBody ref={bodyRef} className='min-h-0 flex-1 gap-3.5 [scrollbar-gutter:stable]'>
             {visitedTabs.has('detail') ? (
               <section hidden={active !== 'detail'} className='min-w-0 shrink-0'>
                 <DetailErrorBoundary key={`detail:${requestKey}`} scope='pane' getCopyText={getFallbackCopyText}>
@@ -474,10 +528,12 @@ function RequestDetail({
                   <PreviewPane
                     state={raw}
                     localDirect={detailRow?.origin === 'local_direct'}
+                    running={running}
+                    debugOn={debugOn}
                     active={active === 'preview'}
                     requestKey={requestKey}
                     scrollContainerRef={bodyRef}
-                    onRetry={() => { void loadRaw() }}
+                    onRetry={refreshRaw}
                   />
                 </DetailErrorBoundary>
               </section>
@@ -485,27 +541,27 @@ function RequestDetail({
             {showRawTab && visitedTabs.has('raw') ? (
               <section hidden={active !== 'raw'} className='min-w-0 shrink-0'>
                 <DetailErrorBoundary key={`raw:${requestKey}`} scope='pane' getCopyText={getFallbackCopyText}>
-                  <RawPane state={debug} onRetry={() => { void loadDebug() }} />
+                  <RawPane state={debug} running={running} debugOn={debugOn} onRetry={refreshDebug} />
                 </DetailErrorBoundary>
               </section>
             ) : null}
-          </SheetBody>
+          </DialogBody>
 
-          <SheetFooter>
+          <DialogFooter className='shrink-0'>
             {footerHint ? (
               <span className='min-w-0 text-[11.5px] leading-snug text-muted-foreground'>{footerHint}</span>
             ) : null}
             <div className='mr-auto' />
-            {isRunning(detailRow) ? (
+            {running ? (
               <Button variant='destructive' disabled={terminate !== 'idle'}
                 onClick={() => { void handleTerminate() }} title={t('断开上游连接，明细记为「请求已被手动终止」')}>
                 {t('终止请求')}
               </Button>
             ) : null}
             <Button variant='outline' onClick={onClose}>{t('关闭')}</Button>
-          </SheetFooter>
-        </SheetContent>
-      </Sheet>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </TooltipProvider>
   )
 }

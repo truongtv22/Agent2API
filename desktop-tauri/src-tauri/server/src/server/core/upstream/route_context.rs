@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use serde_json::{json, Value};
 use crate::server::{config, core::{account_order, routing, routing_groups::{self, GroupProjection, RequestNeeds}}};
 
@@ -12,6 +12,7 @@ pub(crate) struct RequestRouting {
     pub group_projection: GroupProjection,
     positions: HashMap<String, usize>,
     account_id: Option<String>,
+    allowed_accounts: Option<HashSet<String>>,
     require_account: bool,
     pub strict_vision: bool,
     vision_model: Option<String>,
@@ -21,22 +22,32 @@ impl RequestRouting {
     fn capture_with(model: &str, store: &crate::server::core::account_store::store::AccountStore,
         profiles: &config::RoutingProfiles, base: config::RoutingSettings) -> Self {
         let snapshot = store.routing_snapshot();
-        let accounts: Vec<Value> = snapshot.accounts.iter()
+        let accounts: Vec<&Value> = snapshot.accounts.iter()
+            .map(AsRef::as_ref)
             .filter(|account| crate::server::core::account_store::store_view::account_visible(routing::provider_of(account)))
-            .map(|account| account.as_ref().clone()).collect();
-        let ordered = if let Some(profile) = profiles.model_profile(model) {
-            crate::server::core::routing_scope::project_accounts(&accounts, profile)
+            .collect();
+        let now = crate::server::logging::now_ms();
+        let sorting = account_order::sorting_for_routing(&accounts, now);
+        let positions: HashMap<String, usize> = if let Some(profile) = profiles.model_profile(model) {
+            crate::server::core::routing_scope::project_account_ids(&accounts, &sorting, profile)
+                .into_iter()
+                .enumerate()
+                .map(|(index, id)| (id, index))
+                .collect()
         } else {
-            let sorting = account_order::sorting(&accounts, crate::server::logging::now_ms());
-            account_order::ordered_accounts(&accounts, &sorting).into_iter().filter(|account| profiles.global.as_ref().map_or(true, |profile|
-                profile.includes_provider(routing::provider_of(account)) && !routing::account_id(account).is_some_and(|id| profile.excluded_accounts.iter().any(|excluded| excluded == id))))
+            account_order::ordered_account_refs(&accounts, &sorting)
+                .into_iter()
+                .filter(|account| profiles.global.as_ref().map_or(true, |profile|
+                    profile.includes_provider(routing::provider_of(account))
+                        && !routing::account_id(account).is_some_and(|id| profile.excluded_accounts.iter().any(|excluded| excluded == id))))
+                .enumerate()
+                .filter_map(|(index, account)| routing::account_id(account).map(|id| (id.to_string(), index)))
                 .collect()
         };
-        Self { settings: profiles.settings_for(model, base), profile: profiles.effective(model).cloned(),
-            scope: profiles.scope(model).to_string(), captured_at: crate::server::logging::now_ms(), group: None,
-            account_id: None, require_account: false, strict_vision: false, vision_model: None,
-            group_projection: Default::default(), positions: ordered.iter().enumerate().filter_map(|(index, account)|
-                routing::account_id(account).map(|id| (id.to_string(), index))).collect() }
+        Self { settings: profiles.settings_without_group(model, base), profile: profiles.effective(model).cloned(),
+            scope: profiles.scope(model).to_string(), captured_at: now, group: None,
+            account_id: None, allowed_accounts: None, require_account: false, strict_vision: false, vision_model: None,
+            group_projection: Default::default(), positions }
     }
 
     pub fn capture_request(model: &str, store: &crate::server::core::account_store::store::AccountStore,
@@ -54,14 +65,21 @@ impl RequestRouting {
         }
         let mut routing = Self::capture_with(model, store, &profiles, base);
         routing.account_id = scope.and_then(|scope| scope.account_id()).map(str::to_string);
+        routing.allowed_accounts = scope
+            .map(|scope| scope.allowed_account_ids())
+            .filter(|ids| !ids.is_empty())
+            .map(|ids| ids.into_iter().collect());
         routing.require_account = scope.is_some_and(|scope| scope.requires_account());
         if let Some(id) = &routing.account_id {
             routing.positions.retain(|account, _| account == id);
         }
+        if let Some(allowed) = &routing.allowed_accounts {
+            routing.positions.retain(|account, _| allowed.contains(account));
+        }
         if !ignore {
             if let Some(group) = profiles.group_for_model(model).cloned() {
-                if !crate::server::core::key_scope::allows_model(scope, &group.model) {
-                    return Err(crate::server::errors::GatewayError::with_status(404, "此路由组不在网关 Key 的可用模型列表里").with_code("model_not_found"));
+                if !crate::server::core::key_scope::allows_routing_group(scope, &group.id, &group.model) {
+                    return Err(crate::server::errors::GatewayError::with_status(404, "此路由组不在网关 Key 的绑定路由组或可用模型列表里").with_code("model_not_found"));
                 }
                 let snapshot = store.routing_snapshot();
                 let accounts: Vec<_> = snapshot.accounts.iter().map(|account| account.as_ref().clone()).collect();
@@ -73,7 +91,7 @@ impl RequestRouting {
                             && continuation.get("model").and_then(Value::as_str) == routing_groups::candidate_model(account)
                     });
                 }
-                routing.settings = group.settings(base);
+                routing.settings = group.settings(profiles.settings_for("", base));
                 routing.profile = Some(group.profile());
                 routing.scope = group.model.clone();
                 routing.group = Some(group);
@@ -97,13 +115,26 @@ impl RequestRouting {
         self.require_account
     }
 
+    pub fn restricts_accounts(&self) -> bool {
+        self.require_account || self.account_id.is_some() || self.allowed_accounts.is_some()
+    }
+
     pub fn account_id(&self) -> Option<&str> {
         self.account_id.as_deref()
     }
 
     pub fn accounts(&self, accounts: Vec<Value>) -> Vec<Value> {
-        let accounts: Vec<_> = accounts.into_iter().filter(|account| self.account_id.as_deref()
-            .is_none_or(|id| routing::account_id(account) == Some(id))).collect();
+        let accounts: Vec<_> = accounts
+            .into_iter()
+            .filter(|account| {
+                self.account_id
+                    .as_deref()
+                    .is_none_or(|id| routing::account_id(account) == Some(id))
+                    && self.allowed_accounts.as_ref().is_none_or(|allowed| {
+                        routing::account_id(account).is_some_and(|id| allowed.contains(id))
+                    })
+            })
+            .collect();
         if self.group.is_some() {
             return self.group_projection.accounts.iter().filter_map(|candidate| {
                 let mut current = accounts.iter().find(|account| routing::account_id(account) == routing::account_id(candidate)
@@ -169,13 +200,21 @@ impl RequestRouting {
         let mut accounts: Vec<_> = self.positions.iter().map(|(id, position)| (id, position)).collect();
         accounts.sort_by_key(|(id, _)| *id);
         let candidates: Vec<_> = self.group_projection.accounts.iter().map(|account| routing_groups::attempt_key(account)).collect();
+        let mut allowed: Vec<&str> = self
+            .allowed_accounts
+            .iter()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        allowed.sort_unstable();
         json!({ "scope": self.scope, "accounts": accounts, "group": self.group, "candidates": candidates,
-            "account": self.account_id, "requireAccount": self.require_account }).to_string()
+            "account": self.account_id, "allowedAccounts": allowed, "requireAccount": self.require_account }).to_string()
     }
 
     pub fn json(&self) -> Value {
         json!({ "capturedAt": self.captured_at, "scope": self.scope,
             "strategy": self.settings.strategy.as_str(), "sticky": self.settings.sticky.as_str(),
+            "priority": self.settings.priority.as_str(),
             "providerScope": self.profile.as_ref().map(|profile| profile.scope()).unwrap_or(config::RoutingProviderScope::All),
             "providerCount": self.profile.as_ref().map(|profile| profile.providers.len()),
             "accountCount": if self.group.is_some() { self.group_projection.accounts.len() } else { self.positions.len() },

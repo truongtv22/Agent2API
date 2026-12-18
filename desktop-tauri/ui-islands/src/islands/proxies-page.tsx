@@ -2,25 +2,27 @@
 
 import * as React from 'react'
 import { mountOnPage } from '../island-lazy'
+import { IslandErrorBoundary } from '../island-error-boundary'
 import { createRoot } from 'react-dom/client'
 import {
-  Badge, Button, Card, CardHeader, Checkbox, InputGroup, InputGroupAddon,
-  InputGroupInput, ResponsiveSheet, SegmentedControl, Select, SelectContent,
+  Badge, Button, Card, CardHeader, Checkbox, Popover, PopoverContent, PopoverHeader, PopoverTitle, PopoverTrigger,
+  ResponsiveSheet, SearchInput, SegmentedControl, Select, SelectContent,
   SelectItem, SelectTrigger, SelectValue, Spinner, StatusDot, Switch, Table, TableBody, TableCell,
-  TableHead, TableHeader, TableRow, cn,
+  TableHead, TableHeader, TableRow, cn, type SegmentedControlOption,
 } from '@ui'
 import { poolItemAddress } from './accounts-shared'
+import { displayName as remoteDisplayName, target as remoteTarget } from './desktop-connection'
 import {
   batchTest, canRemoveItem, clearSelection, durationText, executeBatchRemove,
   executeRemoveItem, formatTime, getSnapshot, isPicked, items, loadPanel,
-  prepareBatchRemove, setAllPicked, subscribe, syncClash, testItem, toggleItem,
-  togglePick, wb, type ProxyPoolItem,
+  prepareBatchRemove, setAllPicked, setScope, subscribe, syncClash, testItem, toggleItem,
+  togglePick, wb, type ProxyPoolItem, type ProxyScope,
 } from './proxies-state'
 import { ProxyDeleteDialog, ProxyModal, ProxySettingsModal, type ProxyDeleteTarget } from './proxies-dialogs'
-import { COL_CLASS, closeColumnPanel, repaintColumnWidths, setupColumns, visibleColumns } from './proxies-columns'
+import { COL_CLASS, closeColumnPanel, headerAlign as proxyHeaderAlign, repaintColumnWidths, setupColumns, visibleColumns } from './proxies-columns'
 import { TableFooter, useClientPaging } from './table-shell'
 import { t } from '../i18n'
-import { proxyServiceLabels } from '../../../ui-shared/proxy-usage'
+import { formatProxyUsageAccount, proxyServiceLabels } from '../../../ui-shared/proxy-usage'
 import { shouldShowProxyRetirement } from '../../../ui-shared/proxy-retirement'
 import { ProxyRetirementDialog } from '../../../ui-shared/proxy-retirement-dialog'
 
@@ -50,6 +52,10 @@ function ProxiesPage() {
   const [copiedId, setCopiedId] = React.useState<string | null>(null)
   const copyTimer = React.useRef<number | null>(null)
   const [, forceTick] = React.useReducer((tick: number) => tick + 1, 0)
+  const remote = remoteTarget()
+  const remoteName = remote ? remoteDisplayName(remote) : ''
+  const scope: ProxyScope = remote ? snapshot.scope : 'server'
+  const isClient = scope === 'client'
   const rows = items()
   const activeCount = rows.filter(item => item.enabled !== false && !item.resolveError).length
   const invalidCount = rows.filter(item => item.enabled !== false && Boolean(item.resolveError)).length
@@ -69,7 +75,7 @@ function ProxiesPage() {
   const pageRows = paging.paged ? paging.slice(shown) : shown
 
   React.useEffect(() => { if (notice > 0) setNoticeOpen(true) }, [notice])
-  React.useEffect(() => { paging.goto(1) }, [query, protocol, status])
+  React.useEffect(() => { paging.goto(1) }, [scope, query, protocol, status])
   React.useLayoutEffect(() => {
     if (!setupColumns(() => forceTick())) {
       const timer = window.setTimeout(() => setColRetry(tick => tick + 1), 50)
@@ -104,9 +110,9 @@ function ProxiesPage() {
            标签盒子一多，整张表就从「列表」变成「仪表盘」 */
         const protocolText = (item.resolved?.protocol || item.protocol || '').toUpperCase()
         const clashSynced = item.source === 'clash' && !canRemoveItem(item)
-        return <div className='flex min-w-0 flex-col gap-0.5'>
+        return <div className='proxy-cell-stack flex min-w-0 flex-col gap-0.5'>
           <span className='truncate text-[12.5px] font-medium' title={item.name || t('未命名')}>{item.name || t('未命名')}</span>
-          <span className='flex min-w-0 items-center gap-1.5 text-[10.5px] text-muted-foreground'>
+          <span className='proxy-cell-line flex min-w-0 items-center gap-1.5 text-[10.5px] text-muted-foreground'>
             {protocolText ? <>
               <span className='shrink-0 font-mono'>{protocolText}</span>
               <span className='opacity-45' aria-hidden='true'>·</span>
@@ -137,7 +143,7 @@ function ProxiesPage() {
       case 'addr': {
         const address = poolItemAddress(item)
         if (!address && item.resolveError) {
-          return <div className='flex min-w-0 items-center gap-1.5'>
+          return <div className='proxy-cell-inline flex min-w-0 items-center gap-1.5'>
             <span className='min-w-0 truncate text-xs leading-[1.5] text-destructive' title={item.resolveError}>
               {item.resolveError}
             </span>
@@ -149,7 +155,7 @@ function ProxiesPage() {
         const scheme = /^[a-z0-9]+:\/\//i.exec(address)?.[0] ?? ''
         const rest = scheme && address.length > scheme.length ? address.slice(scheme.length) : address
         const copied = copiedId === item.id
-        return <div className='flex min-w-0 items-center gap-1.5'>
+        return <div className='proxy-cell-inline flex min-w-0 items-center gap-1.5'>
           <span className='min-w-0 truncate font-mono text-xs leading-[1.5] text-subtle'
             title={item.resolveError || address}>
             {rest !== address ? <span className='text-muted-foreground'>{scheme}</span> : null}
@@ -170,10 +176,40 @@ function ProxiesPage() {
       case 'usage': {
         const services = proxyServiceLabels(item, t)
         const usedBy = item.usedBy || []
-        const accountLine = usedBy.length ? t('{n} 个账号在用', { n: usedBy.length }) : ''
-        return <div className='flex min-w-0 flex-col gap-0.5'>
-          {accountLine ? <span className='truncate text-[11.5px] text-subtle'
-            title={usedBy.map(entry => entry.name || entry.id).join(t('、'))}>{accountLine}</span> : null}
+        const accountLine = usedBy.length
+          ? (isClient ? t('{n} 个本机切号在用', { n: usedBy.length }) : t('{n} 个账号在用', { n: usedBy.length }))
+          : ''
+        const accountSummary = usedBy.map(formatProxyUsageAccount).filter(Boolean).join(t('、'))
+        return <div className='proxy-cell-stack flex min-w-0 flex-col gap-0.5'>
+          {accountLine ? <Popover>
+            <PopoverTrigger
+              type='button'
+              className='w-fit max-w-full cursor-pointer truncate border-0 bg-transparent p-0 text-left text-[11.5px] text-subtle underline decoration-dashed underline-offset-2 hover:text-foreground'
+              title={accountSummary}>
+              {accountLine}
+            </PopoverTrigger>
+            <PopoverContent align='start' className='w-72 p-0'>
+              <PopoverHeader className='border-b border-border px-3 py-2'>
+                <PopoverTitle className='text-[12px] font-medium'>{accountLine}</PopoverTitle>
+              </PopoverHeader>
+              <div className='max-h-60 overflow-y-auto px-3 py-2'>
+                <ul className='m-0 flex list-none flex-col gap-1.5 p-0'>
+                  {usedBy.map((entry, idx) => {
+                    const provider = entry.providerLabel || entry.provider || ''
+                    const accountName = entry.name || entry.id || t('未命名')
+                    return <li key={entry.id || `${provider}-${accountName}-${idx}`}
+                      className='flex items-center justify-between gap-2 text-[12px] leading-snug'>
+                      <div className='flex min-w-0 items-center gap-1.5'>
+                        {provider ? <Badge variant='secondary' className='shrink-0 px-1.5 py-0 text-[10.5px] font-normal'>{provider}</Badge> : null}
+                        <span className='truncate text-foreground' title={accountName}>{accountName}</span>
+                      </div>
+                      {entry.enabled === false ? <span className='shrink-0 text-[10.5px] text-muted-foreground'>{t('已禁用')}</span> : null}
+                    </li>
+                  })}
+                </ul>
+              </div>
+            </PopoverContent>
+          </Popover> : null}
           {services.length ? <span className='truncate text-[10.5px] text-muted-foreground'
             title={services.join(t('、'))}>{services.join(' · ')}</span> : null}
           {!accountLine && !services.length ? <span className='text-[11.5px] text-muted-foreground'>{t('暂未使用')}</span> : null}
@@ -191,15 +227,15 @@ function ProxiesPage() {
           onCheckedChange={next => void toggleItem(item, next)} />
       }
       case 'test': {
-        if (snapshot.testing === item.id) return <span className='flex items-center gap-1.5 text-[11.5px] text-muted-foreground'><Spinner />{t('测试中…')}</span>
+        if (snapshot.testing === item.id) return <span className='proxy-cell-inline flex items-center gap-1.5 text-[11.5px] text-muted-foreground'><Spinner />{t('测试中…')}</span>
         const last = item.lastTest
         if (item.resolveError) {
-          return <div className='flex min-w-0 flex-col gap-0.5'>
-            <span className='flex items-baseline gap-1.5'>
+          return <div className='proxy-cell-stack flex min-w-0 flex-col gap-0.5'>
+            <span className='proxy-cell-line flex items-baseline gap-1.5'>
               <StatusDot variant='destructive' className='translate-y-[-1px]' />
               <span className='text-[12px] text-destructive'>{t('不可用')}</span>
             </span>
-            {last?.at ? <span className='flex min-w-0 items-baseline gap-1 text-[10.5px] text-muted-foreground'>
+            {last?.at ? <span className='proxy-cell-line flex min-w-0 items-baseline gap-1 text-[10.5px] text-muted-foreground'>
               <span className='shrink-0 font-mono'>{formatTime(last.at)}</span>
               {last.success && last.ip ? <>
                 <span className='opacity-45' aria-hidden='true'>·</span>
@@ -208,17 +244,17 @@ function ProxiesPage() {
             </span> : null}
           </div>
         }
-        if (!last?.at) return <span className='flex items-center gap-1.5 text-[11.5px] text-muted-foreground'>
+        if (!last?.at) return <span className='proxy-cell-inline flex items-center gap-1.5 text-[11.5px] text-muted-foreground'>
           <StatusDot variant='muted' />{t('未检测')}</span>
         /* 颜色只落在状态点上、文字是常规色：结果一眼能扫，整列却不吵。
            时间在前、出口 IP 或失败原因在后 —— 时间永远不会被长文案挤掉 */
-        return <div className='flex min-w-0 flex-col gap-0.5'>
-          <span className='flex items-baseline gap-1.5'>
+        return <div className='proxy-cell-stack flex min-w-0 flex-col gap-0.5'>
+          <span className='proxy-cell-line flex items-baseline gap-1.5'>
             <StatusDot variant={last.success ? 'success' : 'destructive'} className='translate-y-[-1px]' />
             <span className='text-[12px]'>{last.success ? t('可用') : t('失败')}</span>
             <span className='font-mono text-[10.5px] text-muted-foreground'>{durationText(last.durationMs)}</span>
           </span>
-          <span className='flex min-w-0 items-baseline gap-1 text-[10.5px]'>
+          <span className='proxy-cell-line flex min-w-0 items-baseline gap-1 text-[10.5px]'>
             <span className='shrink-0 font-mono text-muted-foreground'>{formatTime(last.at)}</span>
             <span className='opacity-45' aria-hidden='true'>·</span>
             <span className={cn('truncate font-mono', last.success ? 'text-muted-foreground' : 'text-destructive')}
@@ -249,10 +285,26 @@ function ProxiesPage() {
     }
   }
 
+  const scopeOptions: readonly SegmentedControlOption<ProxyScope>[] = [
+    { value: 'server', label: t('远程服务器') },
+    { value: 'client', label: t('本机') },
+  ]
+
   return <>
+    {remote ? <div className='mb-3 flex flex-wrap items-center gap-2'>
+      <SegmentedControl<ProxyScope>
+        aria-label={t('代理范围')}
+        value={scope}
+        disabled={locked}
+        onValueChange={setScope}
+        options={scopeOptions}
+      />
+    </div> : null}
     <Card render={<section />} className='panel'>
       <CardHeader className='panel-head'>
-        <h2>{t('代理列表')}</h2><Badge variant='secondary' shape='tag'>{rows.length}</Badge>
+        <h2>{t('代理列表')}</h2>
+        {remote ? <Badge variant='outline' shape='tag'>{isClient ? t('本机') : (remoteName || t('远程服务器'))}</Badge> : null}
+        <Badge variant='secondary' shape='tag'>{rows.length}</Badge>
         <span className='panel-sub'>
           {!ready ? t('加载中…')
             : invalidCount > 0 ? t('已启用 {n} 个 · {invalid} 个失效', { n: activeCount, invalid: invalidCount })
@@ -288,11 +340,13 @@ function ProxiesPage() {
         inlineClassName='flex flex-wrap items-center gap-2.5 border-b border-border px-4 py-3'
         bodyClassName='proxy-filter-body'
         actions={<Button variant='ghost' size='sm' onClick={clearFilters}>{t('清空')}</Button>}>
-        <InputGroup className='w-[clamp(150px,22vw,240px)]'>
-          <InputGroupInput type='search' value={keyword} aria-label={t('搜索代理')} placeholder={t('搜索名称 / 地址 / 端口')}
-            onChange={event => setKeyword(event.currentTarget.value)} />
-          <InputGroupAddon align='inline-start' aria-hidden='true'><SearchIcon /></InputGroupAddon>
-        </InputGroup>
+        <SearchInput
+          className='w-[clamp(150px,22vw,240px)]'
+          value={keyword}
+          aria-label={t('搜索代理')}
+          placeholder={t('搜索名称 / 地址 / 端口')}
+          onValueChange={setKeyword}
+        />
         <Select value={protocol} onValueChange={value => setProtocol(value || 'all')}>
           <SelectTrigger className='w-[120px]' aria-label={t('按协议筛选')}><SelectValue>{protocol === 'all' ? t('全部协议') : protocol.toUpperCase()}</SelectValue></SelectTrigger>
           <SelectContent><SelectItem value='all'>{t('全部协议')}</SelectItem><SelectItem value='http'>HTTP</SelectItem><SelectItem value='socks5'>SOCKS5</SelectItem></SelectContent>
@@ -302,7 +356,8 @@ function ProxiesPage() {
       <div className='models-table-wrap'>
         <Table container={false} className='models-table proxies-table'>
           <colgroup>{columns.map(column => <col key={column.key} data-col={column.key} className={COL_CLASS[column.key] || undefined} />)}</colgroup>
-          <TableHeader><TableRow>{columns.map(column => <TableHead key={column.key} data-col={column.key} className={`ta-${column.align}`}>
+          <TableHeader><TableRow>{columns.map(column => <TableHead key={column.key} data-col={column.key}
+            className={`ta-${column.key === 'pick' ? column.align : proxyHeaderAlign()}`}>
             {column.key === 'pick' ? <Checkbox checked={allPicked} indeterminate={somePicked} disabled={!shownIds.length || locked}
               aria-label={t('全选当前筛选出的出口')} onCheckedChange={next => setAllPicked(shownIds, next)} /> : column.label}
           </TableHead>)}</TableRow></TableHeader>
@@ -311,8 +366,10 @@ function ProxiesPage() {
             {columns.map(column => <TableCell key={column.key} className={`ta-${column.align}`}>{cell(column.key, item)}</TableCell>)}
           </TableRow>) : <TableRow><TableCell colSpan={columns.length} className='empty'>
             {!ready ? snapshot.error || t('加载中…') : !rows.length ? <div className='flex flex-col items-center gap-3 py-8'>
-              <b className='text-sm text-foreground'>{t('还没有保存的代理')}</b>
-              <p className='text-xs text-subtle'>{t('添加手动 HTTP / SOCKS5 地址，或同步 EasyClash 的端点，供账号与服务线路使用。')}</p>
+              <b className='text-sm text-foreground'>{isClient ? t('还没有保存的本机代理') : t('还没有保存的代理')}</b>
+              <p className='text-xs text-subtle'>{isClient
+                ? t('添加当前设备的 HTTP / SOCKS5 地址，或同步本机 EasyClash 端口，供连接远程服务器时本机切号使用。')
+                : t('添加手动 HTTP / SOCKS5 地址，或同步 EasyClash 的端点，供账号与服务线路使用。')}</p>
               <Button onClick={() => setModal({ item: null })}>{t('添加第一个代理')}</Button>
             </div> : <div className='flex flex-col items-center gap-3 py-5'>
               <span>{t('没有匹配当前筛选的出口')}</span><Button variant='outline' size='sm' onClick={clearFilters}>{t('清空筛选')}</Button>
@@ -325,9 +382,9 @@ function ProxiesPage() {
         onSizeChange={paging.setSize} onPageChange={paging.goto}
         range={paging.paged ? { start: paging.rangeStart, end: paging.rangeEnd } : null} />
     </Card>
-    {modal ? <ProxyModal item={modal.item} onClose={() => setModal(null)} /> : null}
-    {settingsOpen ? <ProxySettingsModal onClose={() => setSettingsOpen(false)} /> : null}
-    {deleteTarget ? <ProxyDeleteDialog target={deleteTarget}
+    {modal ? <ProxyModal item={modal.item} scope={scope} onClose={() => setModal(null)} /> : null}
+    {settingsOpen ? <ProxySettingsModal scope={scope} onClose={() => setSettingsOpen(false)} /> : null}
+    {deleteTarget ? <ProxyDeleteDialog target={deleteTarget} scope={scope}
       onClose={() => setDeleteTarget(null)}
       onConfirm={async options => {
         if (deleteTarget.mode === 'single' && deleteTarget.items.length === 1) {
@@ -355,10 +412,6 @@ function statusOptions(rows: ProxyPoolItem[]): Array<{ value: string; label: str
     { value: 'none', label: t('未检测'), count: rows.filter(item => stateOf(item) === 'none').length },
     { value: 'off', label: t('已禁用'), count: rows.filter(item => stateOf(item) === 'off').length },
   ]
-}
-
-function SearchIcon() {
-  return <svg width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='2' strokeLinecap='round' aria-hidden='true'><circle cx='11' cy='11' r='8' /><path d='m21 21-4.3-4.3' /></svg>
 }
 
 function PlusIcon() {
@@ -439,6 +492,7 @@ declare global {
     wbProxiesPanel?: {
       load: () => Promise<void>
       activate: () => void
+      selectScope: (scope: ProxyScope) => void
       visibleColumns: () => Array<{ key: string }>
     }
   }
@@ -447,6 +501,7 @@ declare global {
 window.wbProxiesPanel = {
   load: () => loadPanel(),
   activate: enteredPage,
+  selectScope: (next: ProxyScope) => setScope(next),
   visibleColumns: () => visibleColumns().map(column => ({ key: column.key })),
 }
 const PAGE_SELECTOR = '.page[data-page="proxies"]'
@@ -455,7 +510,11 @@ function mount(): void {
   if (!section || section.dataset.mounted === '1') return
   section.dataset.mounted = '1'
   section.replaceChildren()
-  createRoot(section).render(<ProxiesPage />)
+  createRoot(section).render(
+    <IslandErrorBoundary mode='page' scope='ProxiesPage'>
+      <ProxiesPage />
+    </IslandErrorBoundary>,
+  )
   if (wb().wbApp?.currentPage === 'proxies') { enteredPage(); void loadPanel() }
 }
 mountOnPage('proxies', PAGE_SELECTOR, mount)

@@ -23,6 +23,7 @@ pub(super) fn validate_identity(options: &super::manifest::Options, account: &Va
 
 pub(super) fn login_cleanup(shared: &Shared, flow: &str) {
     if flow.is_empty() { return; }
+    super::antigravity_acp::cancel_login_sync(flow);
     shared.interactions.remove(flow);
     shared.login_state.lock().unwrap_or_else(|error| error.into_inner())
         .remove_namespace(&format!("{}:{flow}", shared.options.provider));
@@ -323,7 +324,8 @@ impl Host {
             flow: params["flow"].as_str().unwrap_or("").to_string() });
         let _cleanup = cleanup;
         if method == "login.start" && (runtime.shared.options.allows("login.interaction.v1")
-            || runtime.shared.options.allows("login.callback.v1")) {
+            || runtime.shared.options.allows("login.callback.v1")
+            || runtime.shared.options.allows(super::antigravity_acp::CAPABILITY)) {
             let mut nonce = [0u8; 32];
             getrandom::getrandom(&mut nonce).map_err(|_| super::error("无法生成安全的登录流程标识"))?;
             params["flow"] = json!(format!("login_{}", nonce.iter().map(|byte| format!("{byte:02x}")).collect::<String>()));
@@ -336,7 +338,13 @@ impl Host {
             if runtime.shared.options.allows("login.callback.v1") {
                 let port = super::super::bootstrap::loopback_port();
                 if port == 0 { return Err(super::error("网关本机回调端口尚未就绪")); }
-                params["callback_url"] = json!(format!("http://127.0.0.1:{port}/api/session/login/wasm-callback"));
+                let origin = format!("http://127.0.0.1:{port}");
+                let flow_id = params["flow"].as_str().unwrap_or("").to_string();
+                params["callback_origin"] = json!(origin);
+                params["callback_url"] = json!(format!("{origin}/api/session/login/wasm-callback"));
+                if !flow_id.is_empty() {
+                    params["callback_url_with_flow"] = json!(format!("{origin}/api/session/login/wasm-callback/{flow_id}"));
+                }
             }
         }
         let flow = params["flow"].as_str().unwrap_or("").to_string();
@@ -356,7 +364,9 @@ impl Host {
             let url = url::Url::parse(raw).or_else(|_| url::Url::parse(&format!("http://127.0.0.1{}", raw)))
                 .map_err(|_| super::error("登录回调地址无效"))?;
             let states: Vec<_> = url.query_pairs().filter(|(key, _)| key == "state").map(|(_, value)| value.into_owned()).collect();
-            if states.len() != 1 || states[0] != flow { return Err(super::error("登录回调不属于当前流程")); }
+            let query_matches = states.len() == 1 && states[0] == flow;
+            let path_matches = !flow.is_empty() && url.path() == format!("/api/session/login/wasm-callback/{flow}");
+            if !query_matches && !path_matches { return Err(super::error("登录回调不属于当前流程")); }
         }
         if method == "login.submit" { runtime.shared.interactions.check(&flow, &params)?; }
         let proxy = params.get("proxy").cloned().unwrap_or(Value::Null);
@@ -386,10 +396,15 @@ impl Host {
             return Err(proto::WireError::with_code("插件未声明人机验证能力", "forbidden"));
         }
         if sms_captcha && result["challenge"]["type"] == "alicom4"
-            && (runtime.shared.options.provider != "codar"
-                || !runtime.shared.options.allows("login.sms.alicom4.v1"))
+            && !(runtime.shared.options.allows("login.sms.alicom4.v1")
+                || runtime.shared.options.allows("login.captcha.alicom4.v1"))
         {
             return Err(proto::WireError::with_code("插件未声明人机验证能力", "forbidden"));
+        }
+        if sms_captcha && result["challenge"]["type"] == "aliyun"
+            && !runtime.shared.options.allows("login.captcha.aliyun.v1")
+        {
+            return Err(proto::WireError::with_code("插件未声明阿里云人机验证能力", "forbidden"));
         }
         if sms_captcha && result["challenge"]["type"] == "external" {
             runtime.shared.options.check_url(result["challenge"]["url"].as_str().unwrap_or(""), false)?;
@@ -400,7 +415,9 @@ impl Host {
         }
         if let Some(submitted) = submitted { runtime.shared.interactions.accepted(&flow, &submitted); }
         if method == "login.start" {
-            if (runtime.shared.options.allows("login.interaction.v1") || runtime.shared.options.allows("login.callback.v1"))
+            if (runtime.shared.options.allows("login.interaction.v1")
+                || runtime.shared.options.allows("login.callback.v1")
+                || runtime.shared.options.allows(super::antigravity_acp::CAPABILITY))
                 && result["flow"].as_str() != Some(flow.as_str()) {
                 return Err(super::error("交互式登录必须使用主程序分配的流程标识"));
             }
@@ -410,6 +427,7 @@ impl Host {
             let now = crate::server::logging::now_ms();
             let mut proxies = runtime.shared.login_proxies.lock().map_err(|_| super::error("登录会话不可用"))?;
             for expired in proxies.iter().filter(|(_, (until, _, _))| *until <= now).map(|(flow, _)| flow.clone()).collect::<Vec<_>>() {
+                super::antigravity_acp::cancel_login_sync(&expired);
                 runtime.shared.interactions.remove(&expired);
                 if let Ok(mut state) = runtime.shared.login_state.lock() {
                     state.remove_namespace(&format!("{}:{}", runtime.shared.options.provider, expired));

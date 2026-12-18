@@ -78,6 +78,7 @@ export function TaskPluginEditorDialog({
   const [tab, setTab] = React.useState<'ui' | 'basic' | 'code'>('ui')
   const [codeText, setCodeText] = React.useState('')
   const [codeNotice, setCodeNotice] = React.useState<{ kind: 'success' | 'warning'; text: string } | null>(null)
+  const codeTextareaRef = React.useRef<HTMLTextAreaElement>(null)
   const [newDomain, setNewDomain] = React.useState('')
   const [createJob, setCreateJob] = React.useState(autoCreateDefaultJob)
   const [saving, setSaving] = React.useState(false)
@@ -125,6 +126,7 @@ export function TaskPluginEditorDialog({
         ...res.plugin,
         source: prev.source,
         notifyAllowed: prev.notifyAllowed,
+        captchaAllowed: prev.captchaAllowed ?? true,
       }))
       setPreviewValues(defaultValuesForPlugin(res.plugin))
       setCodeNotice({
@@ -255,7 +257,12 @@ export function TaskPluginEditorDialog({
         const res = await request<{ plugin: TaskPlugin }>('POST', '/api/task-plugins/parse', {
           rawScript: codeText,
         })
-        target = { ...res.plugin, source: draft.source, notifyAllowed: draft.notifyAllowed }
+        target = {
+          ...res.plugin,
+          source: draft.source,
+          notifyAllowed: draft.notifyAllowed,
+          captchaAllowed: draft.captchaAllowed ?? true,
+        }
       }
       const res = isNew
         ? await request<{ plugin: TaskPlugin }>('POST', '/api/task-plugins', target)
@@ -302,6 +309,21 @@ export function TaskPluginEditorDialog({
                 }}
               >
                 {t('套用：网页监控通知模板')}
+              </Button>
+              <Button
+                size='xs'
+                variant='outline'
+                onClick={() => {
+                  setTab('code')
+                  setCodeText('')
+                  setCodeNotice({
+                    kind: 'success',
+                    text: t('把别人分享的定时任务脚本文本直接粘贴到下方，系统会自动解析表单与权限。'),
+                  })
+                  window.setTimeout(() => codeTextareaRef.current?.focus(), 0)
+                }}
+              >
+                {t('粘贴分享脚本')}
               </Button>
             </div>
           ) : null}
@@ -587,6 +609,18 @@ export function TaskPluginEditorDialog({
                     </div>
                     <Switch checked={draft.declaresNotify} onCheckedChange={v => syncVisualToCode({ ...draft, declaresNotify: v, notifyAllowed: v })} />
                   </div>
+                  <div className='flex items-center justify-between gap-3 rounded-md border border-hairline bg-surface-2 p-3'>
+                    <div>
+                      <Label className='text-[13px]'>{t('声明人机验证权限')}</Label>
+                      <p className='m-0 mt-0.5 text-[11.5px] text-muted-foreground'>
+                        {t('声明后可在脚本中调用阿里云、极验或极验 4 代人机验证弹窗；用户可随时关闭。')}
+                      </p>
+                    </div>
+                    <Switch
+                      checked={Boolean(draft.declaresCaptcha)}
+                      onCheckedChange={v => syncVisualToCode({ ...draft, declaresCaptcha: v, captchaAllowed: v })}
+                    />
+                  </div>
                 </div>
               ) : (
                 <div className='flex min-h-0 flex-1 flex-col gap-2'>
@@ -594,10 +628,19 @@ export function TaskPluginEditorDialog({
                     <Alert variant={codeNotice.kind === 'success' ? 'success' : 'warning'}>{codeNotice.text}</Alert>
                   ) : null}
                   <Textarea
+                    ref={codeTextareaRef}
                     rows={22}
                     className='min-h-[380px] flex-1 font-mono text-xs leading-relaxed'
                     value={codeText}
+                    placeholder='/* @agent2api-task-plugin ... */'
                     onChange={e => setCodeText(e.currentTarget.value)}
+                    onPaste={e => {
+                      const pasted = e.clipboardData?.getData('text') || ''
+                      if (pasted.includes('@agent2api-task-plugin') && (!codeText.trim() || e.currentTarget.selectionStart === 0 && e.currentTarget.selectionEnd === codeText.length)) {
+                        e.preventDefault()
+                        void syncCodeToVisual(pasted)
+                      }
+                    }}
                   />
                 </div>
               )}

@@ -7,7 +7,7 @@ fn live_profile(def: &ClientDef, path: &Path, id: &str, port: u16) -> Result<Pro
     let mut profile = discover::read(def, path)?.into_iter()
         .find(|profile| profile.id == id)
         .ok_or("客户端配置已变化，请重新检测后再编辑")?;
-    profile.kind = super::kind_of(&profile.base_url, &format!("http://127.0.0.1:{port}")).into();
+    profile.kind = super::kind_of(&profile.base_url, &super::validate::gateway_base_or(port)).into();
     Ok(profile)
 }
 
@@ -26,7 +26,7 @@ pub fn revision(profiles: &[Profile]) -> Option<String> {
 pub fn editable(def: &ClientDef, profile: &Profile) -> bool {
     def.writable && def.protocols.contains(&profile.protocol.as_str())
         && !(def.id == "cline" && profile.native.source_id != "openai-compatible")
-        && !(def.models && profile.native.entry.is_null() && !matches!(def.id, "claude-code" | "codex"))
+        && !(def.models && profile.native.entry.is_null() && !matches!(def.id, "claude-code" | "claude-desktop" | "codex"))
 }
 
 pub fn request_plan(def: &ClientDef, path: &Path, payload: &Value, port: u16) -> Result<clients::Plan, String> {
@@ -70,7 +70,7 @@ pub(super) fn edit_plan(def: &ClientDef, path: &Path, old: &Profile, profile: &P
     let model_ids: std::collections::HashSet<_> = profile.models.iter().map(|model| model.id.as_str()).collect();
     clients::remove_models(def, &mut plan, old, &model_ids)?;
     for change in &mut plan.changes {
-        if change.path != path || def.id == "dsh" { continue; }
+        if change.path != path || matches!(def.id, "dsh" | "claude-desktop") { continue; }
         let original = files::text(change.before.as_deref())?;
         let after = files::text(change.after.as_deref())?;
         let mut value = files::parse(def.format, &after)?;

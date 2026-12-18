@@ -142,17 +142,21 @@ pub mod config;
 pub mod config_migration;
 mod compression;
 pub mod core;
+pub mod crash_report;
 pub mod db;
 pub mod errors;
 pub mod http;
 pub mod logging;
 pub mod logs_store;
 mod listener;
+mod tls;
 mod shutdown;
+pub use core::runtime_capacity::{active_work_counts, ActiveWorkCounts};
 pub use shutdown::ServerHandle;
 mod panel_captcha;
 pub mod request_stats;
 mod static_files;
+pub mod trusted_proxies;
 pub use static_files::EmbeddedUiAssets;
 
 #[cfg(test)]
@@ -241,7 +245,11 @@ pub struct ServerState {
     /// 数据库问题不该让整个应用闪退；网关降级启动至少能给出可读错误。
     db: Option<Db>,
     pub(crate) panel_events_stop: tokio_util::sync::CancellationToken,
+    /// 桌面端停机第二阶段（主动收口）截断信号：仅在短优雅等待期过后触发，
+    /// 通知在途流式对话、WebSocket 回合与大文件下载主动收尾，避免拖死退出或更新。
+    pub(crate) drain_cutoff: tokio_util::sync::CancellationToken,
     advertisements: core::advertisements::AdvertisementCache,
+    docs: core::docs::DocsCache,
     /// 启动时发现「还有旧 JSON/JSONL 文件没搬进库」。
     ///
     /// ── 为什么是 `Arc<AtomicBool>` 而不是裸 `bool` ──────────────
@@ -269,6 +277,15 @@ pub struct ServerState {
 }
 
 impl ServerState {
+    /// 当前进程直接提供的协议。桌面壳始终使用 HTTP，外部反代不影响本机配置。
+    pub fn local_scheme(&self) -> &'static str {
+        if !self.local_panel && std::env::var_os("AGENT2API_TLS_CERT").is_some_and(|path| !path.is_empty()) {
+            "https"
+        } else {
+            "http"
+        }
+    }
+
     /// 构造服务状态，并完成启动期的准备工作。
     ///
     /// 顺序很重要（对照 server.mjs 336-353 行）：
@@ -379,6 +396,10 @@ impl ServerState {
         // 每账号的余额查询记录（余额不足跳过 / 自动禁用的底座）：装库句柄时
         // 顺带做旧 kv 快照的一次性迁移与内存事实表的装载（见 usage_records 模块头）。
         core::usage_records::install(db.clone());
+        // 积分余额的时间序列快照（本地定制，不走 schema 版本链，表自建）：写入点在
+        // `usage_records::write_result` 的成功分支，每次余额查询每个积分钱包一行。
+        core::credit_snapshots::install(db.clone());
+        core::daily_credit_burn::install(db.clone());
         // 签到记录的明细台账（签到中心「签到记录」页）：装句柄即可，记账点在
         // `core::billing::checkin::run_checkin`（唯一），台账全量保留 ——
         // 清历史走签到记录页自己的「清空 / 按筛选删除」（见 checkin_records 模块头）。
@@ -395,7 +416,7 @@ impl ServerState {
         if core::checkin_schedules::extend_providers_once() {
             logging::console_line(
                 "[Checkin]",
-                "已把新加入的签到提供商补进定时条目的签到范围（OfficeAce 果办 / CodeArts）",
+                "已把新加入的签到提供商补进定时条目的签到范围",
             );
         }
         // 每账号的「限制器」（余额 / Token 规则列表）：Token 周期消耗的窗口
@@ -468,6 +489,8 @@ impl ServerState {
         // 但写入静默丢弃、读取返回空（日志丢一条不影响任何业务，降级值见
         // `LogStore` 各方法的说明）。
         logging::init_store(db.clone(), verbose);
+        // 初始化可信反代白名单（配置有值或包含无效条目时在启动阶段记日志）。
+        let _ = trusted_proxies::current();
         // 调试模式的原始报文存储：无论开关是否打开都初始化 —— 开关是**逐请求**
         // 判定的（改完设置下一个请求就生效），存储没就绪会让开启后的第一批
         // 请求无处可落。
@@ -542,6 +565,7 @@ impl ServerState {
                 request_days: settings.request_days,
                 request_count: settings.request_count,
                 daily_days: settings.daily_days,
+                request_log_enabled: settings.request_log_enabled,
             }
         }));
         // 启动即收尾上次运行遗留的进行中行（详情见方法注释）：不等到第一条
@@ -601,7 +625,9 @@ impl ServerState {
             update,
             request_stats,
             advertisements: core::advertisements::AdvertisementCache::new(db.clone()),
+            docs: core::docs::DocsCache::new(db.clone()),
             panel_events_stop: tokio_util::sync::CancellationToken::new(),
+            drain_cutoff: tokio_util::sync::CancellationToken::new(),
             db,
             upgrade_pending: Arc::new(AtomicBool::new(upgrade_pending)),
             startup_maintenance: Arc::new(AtomicBool::new(false)),
@@ -775,8 +801,11 @@ impl ServerState {
         // 服务器停机时进程会结束，任务随之消失。用 crate::spawn_task
         // （与 auto_checkin 同一理由）保证从非 tokio 上下文调用也能进入全局运行时。
         core::scheduled_tasks::spawn(state.store.clone(), state.update.clone());
+        core::account_warmup::spawn(state.store.clone(), state.upstream.clone());
         core::task_plugins::spawn_scheduler();
         core::upstream_versions::spawn();
+        state.advertisements.warm_up();
+        state.docs.warm_up();
         // 配置更新和插件热加载会唤醒排程，关闭时保持等待而不是省掉调度循环。
         core::growth_scheduler::spawn(state.store.clone());
         // ZCode 活动套餐的「推理要不要验证码令牌」由上游配置说 —— 那份同步
@@ -860,6 +889,10 @@ impl ServerState {
 
     pub fn advertisements(&self) -> &core::advertisements::AdvertisementCache {
         &self.advertisements
+    }
+
+    pub fn docs(&self) -> &core::docs::DocsCache {
+        &self.docs
     }
 
     /// 还有没有待迁移的旧文件（升级弹窗的判据；见字段说明）。

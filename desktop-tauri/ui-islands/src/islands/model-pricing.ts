@@ -1,4 +1,5 @@
 import * as React from 'react'
+import { consumeBootstrapSection } from './settings-state/settings-bootstrap'
 import { t } from '../i18n'
 
 export type ModelPriceTier = {
@@ -73,11 +74,13 @@ type BridgeWithPricing = {
 const STORAGE_KEY = 'workbuddy-pricing-display-v1'
 const PRICING_EVENT = 'wb-pricing-changed'
 
-type DisplayState = {
+export type PricingDisplay = {
   currency: 'usd' | 'cny'
   exchangeRate: number
   fx: FxSnapshot
 }
+
+type DisplayState = PricingDisplay
 
 let cachedDisplay: DisplayState = readStoredDisplay()
 
@@ -160,7 +163,8 @@ export async function refreshExchangeRate(): Promise<FxSnapshot | null> {
 export async function loadPricingSettings(): Promise<ModelPricingSettings | null> {
   const bridge = (window as unknown as BridgeWithPricing).workbuddyDesktop
   if (!bridge?.getModelPricing) return null
-  const view = await bridge.getModelPricing()
+  const view = await consumeBootstrapSection('modelPricing', () => bridge.getModelPricing!())
+  if (!view) return null
   updateCachedDisplay({
     currency: view.currency,
     exchangeRate: view.fx?.rate,
@@ -206,6 +210,15 @@ export function formatUnitPrice(
   if (converted >= 0.05) return `${sign}${Number(converted.toFixed(2))}`
   if (converted >= 0.005) return `${sign}${Number(converted.toFixed(3))}`
   return `${sign}${Number(converted.toFixed(4))}`
+}
+
+export function isExplicitFreePrice(pricing: ModelPricingInfo | null | undefined): boolean {
+  const eff = pricing?.effective || pricing?.base
+  if (!pricing?.priced || !eff) return false
+  const isCustom = pricing.source === 'custom'
+    || pricing.source === 'provider_wildcard'
+    || pricing.source === 'model_wildcard'
+  return isCustom && eff.input === 0 && eff.output === 0
 }
 
 export function pricingSourceLabel(source: ModelPricingInfo['source']): string {

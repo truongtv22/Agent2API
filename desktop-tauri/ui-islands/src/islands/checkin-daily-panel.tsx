@@ -1,6 +1,6 @@
 import * as React from 'react'
-import { Badge, Button } from '@ui'
-import { signSingle, store } from './checkin-store'
+import { Badge, Button, Switch } from '@ui'
+import { signSingle, store, toggleAccountCheckinEnabled } from './checkin-store'
 import { MODE_LABEL, MODE_TITLE, formatShort, modesOf, type CheckinAccount, type ProviderGroup } from './checkin-types'
 import { ProviderLogo } from './checkin-row'
 import { DetailLine, StatusBadge } from './checkin-shared'
@@ -57,6 +57,13 @@ export function AccountLine({ account, group, onInspect }: {
         {account.checkinAt ? t('上次 {time}', { time: formatShort(account.checkinAt) }) : t('从未签到')}
       </span>
       <StatusBadge status={status} />
+      <Switch
+        checked={account.checkinEnabled !== false}
+        disabled={store.saving}
+        aria-label={t('{name}参与签到开关', { name: account.name })}
+        title={t('关闭后跳过定时与全部签到，仍可手动单签')}
+        onCheckedChange={checked => void toggleAccountCheckinEnabled(account.id, checked)}
+      />
       <span className='flex shrink-0 items-center gap-0.5'>
         {dailyActivity ? (
           <>
@@ -105,12 +112,12 @@ export function AccountLine({ account, group, onInspect }: {
 
 /** 每日签到的账号列表（右栏）：左栏选全部时按家分组，选一家时只列这一家。 */
 export function DailyAccountList({ entries, showProvider }: {
-  entries: Array<{ group: ProviderGroup; accounts: CheckinAccount[] }>
+  entries: Array<{ group: ProviderGroup; accounts: CheckinAccount[]; continued?: boolean }>
   showProvider: boolean
-}): React.ReactElement {
+}): React.ReactElement | null {
   const [inspectAccount, setInspectAccount] = React.useState<CheckinAccount | null>(null)
   const rows = entries.filter(entry => entry.accounts.length > 0)
-  if (!rows.length) return <p className='ck-list-empty'>{t('没有符合条件的账号。')}</p>
+  if (!rows.length) return null
   return (
     <>
       <div className='ck-account-list'>
@@ -118,7 +125,7 @@ export function DailyAccountList({ entries, showProvider }: {
           <React.Fragment key={entry.group.id}>
             {showProvider ? <div className='ck-account-group'>
               <ProviderLogo id={entry.group.id} label={entry.group.label} />
-              <span>{t(entry.group.label)}</span>
+              <span>{t(entry.group.label)}{entry.continued ? t('（续）') : ''}</span>
               <span className='text-muted-foreground'>{t('{done} / {total} 个账号已签', {
                 done: entry.group.doneCount, total: entry.group.totalCount,
               })}</span>

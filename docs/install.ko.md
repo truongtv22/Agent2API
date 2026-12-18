@@ -101,13 +101,15 @@ cd agent2api-server-linux-amd64      # 압축을 푼 디렉터리 이름에 맞�
 sudo bash install.sh
 ```
 
-스크립트는 `agent2api` 시스템 계정(로그인 불가)을 만들고, 프로그램을 `/opt/agent2api` 에, 데이터를 `/var/lib/agent2api` 에, 설정을 `/etc/agent2api/agent2api.env` 에 두고 systemd 유닛을 `enable + start` 합니다.
+스크립트는 기본적으로 **현재 로그인 계정**으로 서비스를 실행합니다(별도 로그인 불가 시스템 계정을 만들지 않으며 `sudo` 실행 시 호출 사용자, `root` 직접 실행 시 `root`를 사용합니다. 다른 기존 로그인 계정을 지정하려면 `sudo bash install.sh --user <사용자명>`을 사용하세요). 프로그램을 `/opt/agent2api` 에, 데이터를 `/var/lib/agent2api` 에, 설정을 `/etc/agent2api/agent2api.env` 에 두고 systemd 유닛을 `enable + start` 합니다.
+
+쓰기 권한은 데이터 디렉터리와 해당 사용자 홈 디렉터리로만 제한되며(프로그램 디렉터리·시스템 경로·다른 사용자 홈은 읽기 전용으로 보호), 설치 직후부터 **원격 클라이언트 계정 전환, 서버 클라이언트 설정, MCP/Skill 설치, 직접 사용량 수집**이 모두 동작합니다. 완전한 격리가 필요하면 Docker 배포를 권장합니다.
 
 ```bash
-# 업그레이드(데이터와 설정은 유지, 이전 바이너리는 .bak 으로 백업)
+# 업그레이드(데이터·설정 유지, 이전 바이너리는 .bak 백업. 이전 격리 모드 설치는 현재 로그인 계정으로 자동 전환)
 sudo bash install.sh --upgrade
 
-# 제거(데이터 유지). --purge 를 붙이면 데이터와 설정을 함께 삭제
+# 제거(데이터 유지). --purge 를 붙이면 데이터와 설정도 삭제(개인 로그인 계정은 삭제하지 않음)
 sudo bash install.sh --uninstall
 
 # 일상 관리
@@ -118,9 +120,9 @@ journalctl -u agent2api -f
 
 부팅 시 자동 시작, 크래시 후 자동 재시작(`Restart=always`), SIGTERM 우아한 종료(처리 중인 요청을 기다린 뒤 끝나므로 SSE 장기 연결이 끊기지 않습니다)가 모두 설정되어 있습니다. `/etc/agent2api/agent2api.env` 를 수정했다면 `systemctl restart agent2api` 로 반영합니다.
 
-> **systemd 원클릭 업데이트**: 표준 설치에는 제한된 업데이트 프로그램이 포함됩니다. 패널에서 업데이트를 확인하면 다운로드, 공식 체크섬 독립 검증, 백업 및 교체, 재시작과 새 서비스 확인까지 수행합니다. 계정과 설정은 유지되며 게이트웨이는 일반 계정으로 실행되고 프로그램 파일은 root 소유로 보호됩니다.
+> **systemd 원클릭 업데이트**: 표준 설치에는 제한된 업데이트 프로그램이 포함됩니다. 패널에서 업데이트를 확인하면 다운로드, 공식 체크섬 독립 검증, 백업 및 교체, 재시작과 새 서비스 확인까지 수행합니다. 서비스 실행 계정, 계정 데이터 및 설정은 모두 유지되며 프로그램 파일은 항상 root 소유로 보호됩니다.
 >
-> 이전 설치는 이 기능을 포함한 새 서버 패키지를 받아 해당 폴더에서 `sudo bash install.sh --upgrade`를 한 번 실행해 구성 요소를 설치하세요. 사용자 지정 서비스 계정이나 경로는 덮어쓰지 않으므로 기존 배포 절차를 사용하세요. `AGENT2API_SYSTEMD_UPDATE=0`으로 패널 기능을 끄거나 `agent2api-updater.socket`을 비활성화해 업데이트 구성 요소를 끌 수 있습니다. `AGENT2API_SELF_UPDATE`는 여전히 Docker 전용입니다.
+> 이전 격리 계정 `agent2api`로 설치된 환경에서도 패널 원클릭 업데이트는 정상 동작합니다. 원격 클라이언트 기능을 쓰기 위해 현재 로그인 계정으로 자동 전환하려면 새 서버 패키지를 받아 `sudo bash install.sh --upgrade`를 한 번 실행하세요(모든 계정과 설정이 유지됩니다). 공식 관리 대상이 아닌 사용자 지정 서비스 계정이나 경로는 덮어쓰지 않으므로 기존 배포 절차를 사용하세요. `AGENT2API_SYSTEMD_UPDATE=0`으로 패널 기능을 끄거나 `agent2api-updater.socket`을 비활성화해 업데이트 구성 요소를 끌 수 있습니다. `AGENT2API_SELF_UPDATE`는 여전히 Docker 전용입니다.
 >
 > 업데이트 프로그램은 로컬 socket을 사용하며 네트워크 포트를 열지 않습니다. 출시 정책과 검증 정보는 공식 웹사이트에서만 가져옵니다. 독립 검증에 프록시가 필요하면 `/etc/agent2api/updater.env`에 `HTTPS_PROXY`를 설정할 수 있습니다. 교체 실패 시 이전 파일을 복구합니다. 새 서비스 시작을 확인하지 못하면 `/opt/agent2api/.before-update-*`에 복구 파일을 남기고 실패를 알리며 데이터베이스를 자동으로 되돌리지 않습니다.
 
@@ -148,10 +150,22 @@ http://<서버IP>:3065/
 | `AGENT2API_PROXY_API_KEY` | 게이트웨이 키를 하나 미리 설정해 "패널에서 첫 키 만들기"를 건너뜀 |
 | `AGENT2API_PROXY_HOME` | 데이터 디렉터리 |
 | `AGENT2API_HOST` / `AGENT2API_PROXY_PORT` | 수신 주소(기본 `0.0.0.0`) / 포트(기본 `3065`) |
+| `AGENT2API_TLS_CERT` / `AGENT2API_TLS_KEY` | PEM 인증서 체인과 암호화되지 않은 개인 키 경로입니다. 둘 다 설정하면 기존 포트에서 게이트웨이와 패널이 HTTPS를 사용합니다. 둘 다 비어 있으면 HTTP를 유지합니다. 하나만 설정하거나 파일 로드에 실패하면 시작하지 않습니다. |
+| `AGENT2API_TRUSTED_PROXIES` | 신뢰할 리버스 프록시 IP/CIDR 허용 목록(쉼표 구분, 예: `127.0.0.1/32,10.0.0.0/8`). 비워 두면 전달 헤더를 신뢰하지 않으며, 직접 연결 주소가 일치할 때만 `X-Forwarded-For`를 오른쪽부터 해석해 실제 클라이언트 IP를 기록 |
+| `AGENT2API_GATEWAY_MAX_BODY_BYTES` | 추론 요청 본문의 최대 크기(바이트 단위 양의 정수, 기본값은 무제한). 초과하면 HTTP 413을 반환합니다. |
 | `AGENT2API_PANEL_PORT` | 패널을 별도 포트로 분리: 관리 플레인이 그 포트에서 수신하고 주 포트는 `/v1/*` 만 제공 |
 | `AGENT2API_ALLOW_NO_KEY` | `1`이면 fail-closed 해제(순수 내부망 한정) |
 | `AGENT2API_LOG_FILE` | 로그 파일 경로, 기본 `{데이터 디렉터리}/logs/server.log` |
 | `AGENT2API_VERBOSE` | `1`이면 debug 로그 활성화 |
+| `AGENT2API_BUN_PATH` | 서드파티 호환 스크립트 플러그인용 로컬 Bun 실행 파일 절대 경로(1.2.0 이상). UI 설정보다 우선 |
+| `AGENT2API_AGY_MAX_POOLED_PROCS` | Antigravity `agy acp` 유휴 프로세스 풀 상한(기본 `4`, 범위 0~64; `0`이면 사용 후 즉시 종료) |
+| `AGENT2API_AGY_IDLE_TTL_SECS` | Antigravity `agy acp` 유휴 프로세스 타임아웃 회수 시간(초, 기본 `180`, 범위 10~3600) |
+
+**HTTPS**
+
+- 활성화하면 기존 포트는 HTTPS만 허용합니다. HTTP 연결은 리디렉션 없이 끊어집니다. 브라우저 북마크, AI 클라이언트와 모바일 앱의 주소를 `http://`에서 `https://`로 변경하세요. 로컬 Agent가 `https://127.0.0.1`을 사용하려면 클라이언트가 인증서를 신뢰해야 하며 인증서에 해당 IP가 포함되어야 합니다.
+- 서버가 30초마다 파일을 확인합니다. Unix에서는 `SIGHUP`으로 즉시 확인할 수 있습니다. 인증서와 개인 키가 일치할 때만 새 연결에 적용합니다. 갱신에 실패하면 이전 인증서를 유지하고 재시도하며 기존 연결은 끊기지 않습니다. Docker에서는 갱신 중 교체된 파일을 인식하도록 인증서 디렉터리 전체를 읽기 전용으로 마운트하세요(예: `./certs:/tls:ro`).
+- Linux에서 `install.sh`는 기본적으로 현재 로그인한 계정으로 systemd 서비스를 실행합니다. 해당 계정이 Certbot의 `/etc/letsencrypt/live` 또는 `archive` 디렉터리를 읽을 수 없다면 갱신할 때마다 인증서 체인과 개인 키를 서비스가 읽을 수 있는 전용 디렉터리(예: `/etc/agent2api/tls`)에 배포하고 개인 키 읽기 권한을 제한하세요. HTTPS가 활성화된 경우에만 `SIGHUP`을 처리합니다. HTTP 모드에서 이 신호를 보내면 기본적으로 프로세스가 종료됩니다.
 
 Linux 에서는 `/etc/agent2api/agent2api.env` 에, Windows 에서는 서비스 레지스트리 키 `HKLM\SYSTEM\CurrentControlSet\Services\Agent2API\Environment` 에 적습니다(`install-service.ps1` 이 기본 항목을 기록하며, 다시 실행할 때는 기존 설정을 유지하고 매개변수로 명시한 항목만 변경합니다).
 
@@ -192,11 +206,17 @@ services:
 | `AGENT2API_ADMIN_USER` + `AGENT2API_ADMIN_PASSWORD` | 관리자 계정과 비밀번호 사전 설정(비밀번호는 평문으로 입력, 시작 시 자동 해시). 미설정 시 패널에서 등록 |
 | `AGENT2API_PANEL_PORT` | 패널을 별도 포트로 분리: 설정하면 패널(UI + `/api/*`)이 해당 포트만 수신하고, 공개 측에는 메인 포트만 매핑해 관리 표면을 내부에 둘 수 있습니다(패널 포트는 루프백에 바인딩. `127.0.0.1:3066:3066`처럼 기재) |
 | `AGENT2API_HOST` / `AGENT2API_PROXY_PORT` | 수신 주소(기본 `0.0.0.0`) / 포트(기본 `3065`) |
+| `AGENT2API_TLS_CERT` / `AGENT2API_TLS_KEY` | PEM 인증서 체인과 암호화되지 않은 개인 키 경로입니다. 둘 다 설정하면 기존 포트에서 게이트웨이와 패널이 HTTPS를 사용합니다. 둘 다 비어 있으면 HTTP를 유지합니다. 하나만 설정하거나 파일 로드에 실패하면 시작하지 않습니다. |
+| `AGENT2API_TRUSTED_PROXIES` | 신뢰할 리버스 프록시 IP/CIDR 허용 목록(쉼표 구분, 예: `127.0.0.1/32,10.0.0.0/8`). 비워 두면 전달 헤더를 신뢰하지 않으며, 직접 연결 주소가 일치할 때만 `X-Forwarded-For`를 오른쪽부터 해석해 실제 클라이언트 IP를 기록 |
+| `AGENT2API_GATEWAY_MAX_BODY_BYTES` | 추론 요청 본문의 최대 크기(바이트 단위 양의 정수, 기본값은 무제한). 초과하면 HTTP 413을 반환합니다. |
 | `AGENT2API_ALLOW_NO_KEY` | `1`이면 fail-closed 해제(키 미설정이어도 `/v1` 허용, 순수 내부망 한정) |
 | `AGENT2API_CAPTCHA_ENABLED` | 로그인 페이지 사람 확인 위젯: 기본 `1`(켜짐), `0`은 끔 |
+| `TZ` | 컨테이너 프로세스 시간대(기본 `Asia/Shanghai`). 보고서/요청 로그의 일자 구분, 계정 예열, 크레딧 일일 보고, Key 사용량·속도 제한 기간, 로그 보존 일자 처리가 모두 이를 따릅니다. 중국 외 지역은 `UTC` 등을 명시하세요. 변경 시 이들 일자 경계가 이동합니다(업그레이드 시 동작 변경) |
 | `AGENT2API_SELF_UPDATE` | 컨테이너 안의 업데이트 창구: 기본 `1`(켜짐. 패널에서 "다운로드 후 업데이트" 가능). `0`이면 꺼지고 수동 업그레이드만 가능 |
 | `AGENT2API_IMAGE_CACHE_MB` | 생성 이미지의 다운로드 메모리 캐시 상한(MiB, 기본 `128`, 범위 8~4096). 잘못된 값 / 범위 밖은 기본값으로 폴백 |
 | `AGENT2API_IMAGE_COMPRESS_CACHE_MB` | 세션 이미지 압축 결과의 메모리 캐시 상한(MiB, 기본 `128`, 범위 8~4096, 기준 동일) |
+| `AGENT2API_AGY_MAX_POOLED_PROCS` | Antigravity `agy acp` 유휴 프로세스 풀 상한(기본 `4`, 범위 0~64; `0`이면 사용 후 즉시 종료) |
+| `AGENT2API_AGY_IDLE_TTL_SECS` | Antigravity `agy acp` 유휴 프로세스 타임아웃 회수 시간(초, 기본 `180`, 범위 10~3600) |
 
 소프트웨어와 플러그인의 버전 확인 및 설치 파일 다운로드는 [Agent2API 공식 웹사이트](https://agent2api.dev/downloads)만 사용합니다. 사용자 지정 업데이트 소스와 GitHub 가속 소스는 더 이상 지원하지 않으며 GitHub 토큰도 필요하지 않습니다. 공식 웹사이트 연결에 사용할 프록시는 업데이트 설정에서 선택할 수 있습니다.
 
@@ -267,6 +287,49 @@ print(resp.choices[0].message.content)
 
 데스크톱 설치 패키지에는 웹 패널의 `ui/` 리소스가 포함되어 있습니다. "웹 관리 패널도 공개"를 켜면 게이트웨이에 연결할 수 있는 기기의 브라우저에서 로그인하여 관리할 수 있습니다. 접근 범위는 게이트웨이와 같습니다. 끄면 웹 화면 제공만 중단되며 API 전달과 로컬 데스크톱 관리에는 영향이 없습니다. **데스크톱 창은 독립된 로컬 세션을 사용하므로 별도의 웹 로그인이 필요 없습니다**. 브라우저에서 패널에 접근할 때는 관리자 로그인이 필요합니다.
 
+### 리버스 프록시(Nginx)
+
+Nginx 뒤에서 패널이나 게이트웨이를 공개할 때는 `proxy_read_timeout`을 늘리는 것 외에 아래 사항도 함께 확인하세요:
+
+- **패널 실시간 푸시(`/api/panel/events`)에서 버퍼링과 gzip 압축 끄기**: 서버는 15초마다 하트비트를 보내고 `X-Accel-Buffering: no` 및 `Cache-Control: no-cache, no-store, no-transform` 헤더를 반환하지만, Nginx에 `gzip on`이 켜져 있거나 앞단 CDN/프록시가 응답을 버퍼링·압축하면 작은 SSE 청크가 버퍼에 쌓여 프런트엔드가 타임아웃으로 재연결을 반복할 수 있습니다.
+- **`/health`를 그대로 전달하기**: 웹 패널은 `/health`의 JSON 상태를 주기적으로 확인합니다. 프록시가 `/health`를 차단·변조하거나 전달하지 않으면 상단에 서버 연결 끊김 배너가 반복해서 표시됩니다. 포트 분리 배포(`AGENT2API_PANEL_PORT` 설정)에서도 패널 포트가 `/health`를 제공합니다(`3.6.3` 이하 버전은 패널 포트에 `/health`가 마운트되지 않았으므로 구버전에서는 패널 리버스 프록시에서 `location = /health`만 게이트웨이 포트로 전달해야 합니다).
+- **실제 클라이언트 IP 전달(필요 시 설정)**: 헤더 스푸핑을 막기 위해 기본값은 직접 TCP 연결 주소만 사용합니다. Nginx 등 리버스 프록시 뒤에서는 게이트웨이 프로세스에 `AGENT2API_TRUSTED_PROXIES`를 지정하세요(예: 동일 호스트는 `127.0.0.1/32`, 컨테이너 브리지는 실제 프록시 CIDR. 다중 프록시는 허용 목록 기준으로 오른쪽부터 벗겨 내며 `X-Real-IP`만 단독 사용하지 않습니다). 직접 통제하는 프록시 주소만 허용 목록에 넣으세요.
+
+참고 설정:
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:3065;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $http_connection;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+}
+
+# 패널 SSE 실시간 스트림: 하트비트 지연을 막기 위해 버퍼링과 gzip 비활성화
+location = /api/panel/events {
+    proxy_pass http://127.0.0.1:3065;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_buffering off;
+    proxy_cache off;
+    gzip off;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+}
+```
+
+> Nginx 앞단에 CDN, WAF 또는 다른 리버스 프록시가 있다면 그 계층에서도 `/api/panel/events`(및 `/v1/` 스트리밍 경로)의 버퍼링과 압축을 꺼야 합니다.
+
 ## 모바일
 
 모바일은 세 가지 형태가 있습니다. 필요에 따라 고르세요:
@@ -310,7 +373,7 @@ print(resp.choices[0].message.content)
 
 **APK의 알려진 제한**:
 
-- 프로토콜을 쓰지 않으면 `http://` LAN 주소에 평문으로 접속합니다. 위험은 "같은 LAN에서 도청 가능"이며, 게이트웨이 자체는 관리자 로그인을 요구합니다. 없애려면 게이트웨이에 TLS를 설정하고(리버스 프록시나 터널도 가능) App에 `https://` 주소를 입력하세요 — 프로토콜은 입력한 그대로 유지되며, 인증서가 유효하지 않으면 연결 확인이 바로 실패합니다.
+- 프로토콜을 쓰지 않으면 `http://` LAN 주소에 평문으로 접속합니다. 위험은 "같은 LAN에서 도청 가능"이며, 게이트웨이 자체는 관리자 로그인을 요구합니다. 없애려면 게이트웨이에 TLS를 설정하고(기본 제공 HTTPS, 리버스 프록시 또는 터널 사용 가능) App에 `https://` 주소를 입력하세요 — 프로토콜은 입력한 그대로 유지되며, 인증서가 유효하지 않으면 연결 확인이 바로 실패합니다.
 - UI는 APK 버전을 따르며 게이트웨이 업그레이드를 따라가지 않습니다. 게이트웨이 업그레이드로 새 화면이 생겼다면 그걸 보려면 새 APK가 필요합니다 (데이터 변화는 영향 없음).
 
 ### IPA 설치 (iOS)
