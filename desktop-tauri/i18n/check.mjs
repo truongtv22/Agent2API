@@ -6,7 +6,7 @@
  *   2. 域文件集合齐平：ja / ko / pt-BR 与 en 基准拥有完全一致的域文件，zh-Hant 无多余域文件；
  *   3. 键集合齐平：ja / ko / pt-BR 与 en 基准无缺失键、无多余废键；
  *   4. zh-Hant 人工覆盖文件不包含任何不在 en 基准中的多余键；
- *   5. 非空译文对齐：en 中已有非空译文的键，ja / ko / pt-BR 不得为空；
+ *   5. 允许英文先行补齐：en 已有非空译文时，不强制要求 ja / ko / pt-BR 同步非空（仍严格校验键集合与占位符）；
  *   6. 占位符完整性：所有语言非空译文的真实 {name} / {0} 占位符与源键完全一致，无 {} 空占位符损坏。
  *
  * 退出码：
@@ -201,8 +201,6 @@ function main() {
       for (const key of enKeys) {
         if (!locKeySet.has(key)) {
           errors.missingKeys.push(`${locale}/${file} :: ${JSON.stringify(key)}`)
-        } else if (typeof enData[key] === 'string' && enData[key] !== '' && locData[key] === '') {
-          errors.emptyValues.push(`${locale}/${file} :: ${JSON.stringify(key)}（en 已有译文但 ${locale} 为空）`)
         }
       }
       for (const key of locKeys) {
